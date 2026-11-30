@@ -1,6 +1,8 @@
 package com.igormaznitsa.nanollvm.models.internal;
 
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BERT;
+import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BITNET;
+import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BITNET_EMBEDDING;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_GEMMA3;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_GEMMA3_EMBEDDING;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_GEMMA4;
@@ -10,10 +12,12 @@ import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_PIPER;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_QWEN3;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_QWEN3_5;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_WHISPER;
+import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ATTN_SUB_NORM;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.DOWN_PROJ_WEIGHT;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.EMBEDDING_DOWN_PROJ;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.EMBEDDING_UP_PROJ;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.EMBED_TOKENS;
+import static com.igormaznitsa.nanollvm.models.internal.WeightNames.FFN_SUB_NORM;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.GATE_UP_PROJ;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.GATE_UP_PROJ_WEIGHT;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.GGUF_OUTPUT;
@@ -77,6 +81,7 @@ public final class WeightSchema {
       case ARCH_QWEN3 -> qwen3(config);
       case ARCH_QWEN3_5 -> qwen35(config);
       case ARCH_LLAMA -> llama(config);
+      case ARCH_BITNET -> bitnet(config);
       case ARCH_LFM2 -> lfm2(config);
       case ARCH_BERT -> bert(config);
       case ARCH_WHISPER -> whisper(config);
@@ -88,6 +93,7 @@ public final class WeightSchema {
   public static WeightSchema forGguf(final String arch, final Config.HfConfig config) {
     return switch (arch) {
       case ARCH_QWEN3 -> qwen3Gguf(config);
+      case ARCH_BITNET_EMBEDDING -> bitnetEmbeddingGguf(config);
       case ARCH_QWEN3_5 -> qwen35Gguf(config);
       case ARCH_LFM2 -> lfm2(config);
       case ARCH_BERT -> bert(config);
@@ -122,6 +128,71 @@ public final class WeightSchema {
       expected.add(LM_HEAD);
     }
     return new WeightSchema(PACKED_MODULES_MAPPING, expected, optional);
+  }
+
+  /**
+   * BitNet b1.58 chat. Same fused Q/K/V and gate/up layout as Llama, plus the two sub-layer norms.
+   *
+   * @since 1.6.0
+   */
+  public static WeightSchema bitnet(final Config.HfConfig config) {
+    Set<String> expected = new LinkedHashSet<>();
+    Set<String> optional = new LinkedHashSet<>();
+    expected.add(EMBED_TOKENS);
+    for (int i = 0; i < config.numHiddenLayers(); i++) {
+      String prefix = layer(i);
+      String attn = selfAttn(i);
+      String mlpPrefix = mlp(i);
+      expected.add(prefix + INPUT_LAYERNORM);
+      expected.add(prefix + POST_ATTENTION_LAYERNORM);
+      expected.add(attn + QKV_PROJ_WEIGHT);
+      expected.add(attn + O_PROJ_WEIGHT);
+      expected.add(attn + ATTN_SUB_NORM);
+      expected.add(mlpPrefix + GATE_UP_PROJ_WEIGHT);
+      expected.add(mlpPrefix + DOWN_PROJ_WEIGHT);
+      expected.add(mlpPrefix + FFN_SUB_NORM);
+    }
+    expected.add(MODEL_NORM);
+    if (config.tieWordEmbeddings()) {
+      optional.add(LM_HEAD);
+    } else {
+      expected.add(LM_HEAD);
+    }
+    return new WeightSchema(PACKED_MODULES_MAPPING, expected, optional);
+  }
+
+  /**
+   * BitNet embedding GGUF on a Qwen3 backbone. Projections stay separate because each one has its
+   * own input norm.
+   *
+   * @since 1.6.0
+   */
+  public static WeightSchema bitnetEmbeddingGguf(final Config.HfConfig config) {
+    Set<String> expected = new LinkedHashSet<>();
+    expected.add(GGUF_TOKEN_EMBD);
+    expected.add(GGUF_OUTPUT_NORM);
+    for (int i = 0; i < config.numHiddenLayers(); i++) {
+      String blk = ggufBlk(i);
+      expected.add(blk + "attn_norm.weight");
+      expected.add(blk + "ffn_norm.weight");
+      expected.add(blk + "attn_q.weight");
+      expected.add(blk + "attn_k.weight");
+      expected.add(blk + "attn_v.weight");
+      expected.add(blk + "attn_output.weight");
+      expected.add(blk + "attn_q_norm.weight");
+      expected.add(blk + "attn_k_norm.weight");
+      expected.add(blk + "attn_q_norm_in.weight");
+      expected.add(blk + "attn_k_norm_in.weight");
+      expected.add(blk + "attn_v_norm_in.weight");
+      expected.add(blk + "attn_output_norm_in.weight");
+      expected.add(blk + "ffn_gate.weight");
+      expected.add(blk + "ffn_up.weight");
+      expected.add(blk + "ffn_down.weight");
+      expected.add(blk + "ffn_gate_norm_in.weight");
+      expected.add(blk + "ffn_up_norm_in.weight");
+      expected.add(blk + "ffn_down_norm_in.weight");
+    }
+    return new WeightSchema(Map.of(), expected, Set.of());
   }
 
   public static WeightSchema qwen3(final Config.HfConfig config) {

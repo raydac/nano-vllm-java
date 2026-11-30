@@ -9,9 +9,10 @@ import com.igormaznitsa.nanollvm.tensor.VectorMath;
 import java.util.Arrays;
 
 /**
- * Bidirectional grouped-query attention for an encoder. No KV cache. A positive window is an
- * exclusive distance: query {@code i} attends to key {@code j} when {@code |i - j|} is smaller
- * than that distance. Zero attends to every key.
+ * Grouped-query attention for an encoder. No KV cache. The default is bidirectional. A positive
+ * window is an exclusive distance: query {@code i} attends to key {@code j} when {@code |i - j|}
+ * is smaller than that distance. Zero attends to every key. Causal mode attends only to keys at
+ * or before the query.
  *
  * @since 1.5.0
  */
@@ -23,6 +24,7 @@ public final class GroupedEncoderAttention {
   private final int repeats;
   private final float scale;
   private final int windowExclusive;
+  private final boolean causal;
 
   /**
    * @param numHeads        query heads
@@ -37,6 +39,21 @@ public final class GroupedEncoderAttention {
     final int headDim,
     final float scale,
     final int windowExclusive
+  ) {
+    this(numHeads, numKvHeads, headDim, scale, windowExclusive, false);
+  }
+
+  /**
+   * @param causal when {@code true}, query {@code i} attends only to keys {@code j <= i}
+   * @since 1.6.0
+   */
+  public GroupedEncoderAttention(
+    final int numHeads,
+    final int numKvHeads,
+    final int headDim,
+    final float scale,
+    final int windowExclusive,
+    final boolean causal
   ) {
     if (numHeads <= 0 || numKvHeads <= 0 || headDim <= 0) {
       throw new IllegalArgumentException("numHeads, numKvHeads, and headDim must be > 0");
@@ -53,6 +70,7 @@ public final class GroupedEncoderAttention {
     this.repeats = numHeads / numKvHeads;
     this.scale = scale;
     this.windowExclusive = windowExclusive;
+    this.causal = causal;
   }
 
   /**
@@ -122,8 +140,12 @@ public final class GroupedEncoderAttention {
       int token = job % seq;
       int kvHead = head / this.repeats;
       int queryAt = queryOff + token * queryWidth + head * this.headDim;
-      int from = this.windowExclusive <= 0 ? 0 : Math.max(0, token - (this.windowExclusive - 1));
-      int to = this.windowExclusive <= 0 ? seq : Math.min(seq, token + this.windowExclusive);
+      int from = this.causal || this.windowExclusive <= 0
+        ? 0
+        : Math.max(0, token - (this.windowExclusive - 1));
+      int to = this.causal
+        ? token + 1
+        : (this.windowExclusive <= 0 ? seq : Math.min(seq, token + this.windowExclusive));
       float max = Float.NEGATIVE_INFINITY;
       for (int keyIndex = from; keyIndex < to; keyIndex++) {
         float score = VectorMath.dot(

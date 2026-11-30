@@ -238,7 +238,7 @@ public final class Tokenizer {
    * @since 1.1.0
    */
   public boolean skipSpecialTokensOnChatDecode() {
-    return this.chatFormat == ChatFormat.TURN_BASED;
+    return this.chatFormat == ChatFormat.TURN_BASED || this.chatFormat == ChatFormat.LLAMA3;
   }
 
   /**
@@ -366,6 +366,8 @@ public final class Tokenizer {
     List<String> blocks = new ArrayList<>();
     if (this.chatFormat == ChatFormat.TURN_BASED) {
       this.appendTurnBasedBlocks(blocks, messages, addGenerationPrompt, enableThinking);
+    } else if (this.chatFormat == ChatFormat.LLAMA3) {
+      this.appendLlama3Blocks(blocks, messages, addGenerationPrompt);
     } else if (this.chatFormat == ChatFormat.CHATML) {
       this.appendChatMlBlocks(blocks, messages, addGenerationPrompt, enableThinking, thinkOpen,
         thinkClose);
@@ -393,6 +395,22 @@ public final class Tokenizer {
       suffix = suffix + thinkOpen + "\n\n" + thinkClose + "\n\n";
     }
     blocks.add(suffix);
+  }
+
+  private void appendLlama3Blocks(final List<String> blocks,
+                                  final List<Map<String, String>> messages,
+                                  final boolean addGenerationPrompt) {
+    if (this.vocab.contains("<|begin_of_text|>")) {
+      blocks.add("<|begin_of_text|>");
+    }
+    for (Map<String, String> msg : messages) {
+      String role = msg.getOrDefault("role", "user");
+      blocks.add("<|start_header_id|>" + role + "<|end_header_id|>\n\n"
+        + msg.getOrDefault("content", "") + "<|eot_id|>");
+    }
+    if (addGenerationPrompt) {
+      blocks.add("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    }
   }
 
   private void appendPlainBlocks(final List<String> blocks,
@@ -503,6 +521,13 @@ public final class Tokenizer {
     /**
      * Plain {@code role: text} fallback when no chat markers are present.
      */
-    PLAIN
+    PLAIN,
+    /**
+     * Llama 3 header turns: {@code <|start_header_id|>role<|end_header_id|>} closed by
+     * {@code <|eot_id|>}.
+     *
+     * @since 1.6.0
+     */
+    LLAMA3
   }
 }

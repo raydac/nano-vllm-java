@@ -1,6 +1,7 @@
 package com.igormaznitsa.nanollvm.models.llmarch;
 
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BERT;
+import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BITNET_EMBEDDING;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_LFM2;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_QWEN3;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_QWEN3_5;
@@ -72,6 +73,51 @@ final class GgufConfigs {
       10_000f,
       0f,
       0,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false
+    );
+  }
+
+  /**
+   * BitNet embedding GGUF whose metadata prefix is still {@code qwen3}.
+   *
+   * @since 1.6.0
+   */
+  static Config.HfConfig bitnetEmbedding(final ContainerCatalog catalog) {
+    Config.HfConfig qwen = qwen3(catalog);
+    return new Config.HfConfig(
+      qwen.vocabSize(),
+      qwen.hiddenSize(),
+      qwen.intermediateSize(),
+      qwen.numHiddenLayers(),
+      qwen.numAttentionHeads(),
+      qwen.numKeyValueHeads(),
+      qwen.headDim(),
+      qwen.maxPositionEmbeddings(),
+      qwen.rmsNormEps(),
+      "silu",
+      true,
+      qwen.attentionBias(),
+      qwen.ropeTheta(),
+      qwen.ropeScaling(),
+      qwen.torchDtype(),
+      ARCH_BITNET_EMBEDDING,
+      List.of("BitNetForEmbedding"),
+      "silu",
+      qwen.slidingWindow(),
+      qwen.layerTypes(),
+      qwen.ropeLocalBaseFreq(),
+      qwen.queryPreAttnScalar(),
+      qwen.convLCache(),
       false,
       false,
       false,

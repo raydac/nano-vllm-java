@@ -3,6 +3,7 @@ package com.igormaznitsa.nanollvm.tensor;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_BF16;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_F16;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_F32;
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_I2_S;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_IQ4_NL;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_Q3_K;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_Q4_0;
@@ -37,6 +38,7 @@ public sealed interface LinearKernel permits DenseF32LinearKernel, PackedLinearK
       case TYPE_IQ4_NL -> packed(weight, "packed-iq4_nl", TYPE_IQ4_NL);
       case TYPE_F16 -> packed(weight, "packed-f16", TYPE_F16);
       case TYPE_BF16 -> packed(weight, "packed-bf16", TYPE_BF16);
+      case TYPE_I2_S -> packed(weight, "packed-i2_s", TYPE_I2_S);
       case TYPE_F32 -> DenseF32LinearKernel.of(weight.materialize());
       default -> PackedLinearKernel.of(
         weight, "packed-ggml-" + weight.ggmlType(), weight::dequantizeRow);

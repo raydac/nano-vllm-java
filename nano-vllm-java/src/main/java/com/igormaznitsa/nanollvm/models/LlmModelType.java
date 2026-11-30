@@ -16,7 +16,7 @@ public enum LlmModelType {
    * Tiny Voca text-to-speech folder ({@code config.json} plus safetensors, GGUF, or ONNX)
    * or a tiny-voca {@code .gguf} file.
    *
-   * @since 1.5.1
+   * @since 1.6.0
    */
   TINY_VOCA,
   FASTTEXT,

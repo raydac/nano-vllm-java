@@ -34,7 +34,7 @@ public final class LlmOptionalData {
    * ({@code F2} and {@code M2} in English, {@code F} and {@code M} in Russian). Omit the key to
    * use the first speaker. A line can still override it with a leading {@code voice=NAME}.
    *
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static final Key<String> SYNTHESIS_VOICE = Key.of("synthesis.voice", String.class);
 
@@ -42,7 +42,7 @@ public final class LlmOptionalData {
    * Speaking rate for a tiny-voca checkpoint. {@code 1} is the model's own pace. Values outside
    * {@code 0.25} … {@code 4} are clamped. A line can still override it with a leading {@code speed=}.
    *
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static final Key<Float> SYNTHESIS_SPEED = Key.of("synthesis.speed", Float.class);
 
@@ -51,7 +51,7 @@ public final class LlmOptionalData {
    * about one semitone. Values outside {@code -2} … {@code 2} are clamped. A line can still
    * override it with a leading {@code pitch=}.
    *
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static final Key<Float> SYNTHESIS_PITCH = Key.of("synthesis.pitch", Float.class);
 
@@ -60,7 +60,7 @@ public final class LlmOptionalData {
    * flattens it, and higher values widen it. Values outside {@code 0} … {@code 3} are clamped.
    * A line can still override it with a leading {@code range=}.
    *
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static final Key<Float> SYNTHESIS_RANGE = Key.of("synthesis.range", Float.class);
 

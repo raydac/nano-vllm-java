@@ -10,7 +10,7 @@ import com.igormaznitsa.nanollvm.models.internal.WeightBag;
  * @since 1.1.0
  */
 abstract sealed class EmbeddingArchitecture implements ArchitectureProcessor
-  permits BertProcessor, Gemma3EmbeddingProcessor {
+  permits BertProcessor, Gemma3EmbeddingProcessor, BitNetEmbeddingProcessor {
 
   /**
    * Embedding families are never causal chat graphs.

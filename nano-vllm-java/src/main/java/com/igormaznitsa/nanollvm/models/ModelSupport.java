@@ -1,6 +1,8 @@
 package com.igormaznitsa.nanollvm.models;
 
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BERT;
+import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BITNET;
+import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BITNET_EMBEDDING;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_FASTTEXT;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_GEMMA3;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_GEMMA3_EMBEDDING;
@@ -47,9 +49,10 @@ public final class ModelSupport {
   public static final String CATALOG = """
     Supported by this library:
       Chat from a Hugging Face folder (config.json + *.safetensors or *.onnx): qwen3, qwen3_5 (text; vision tower skipped), gemma3 / gemma3_text, \
-    gemma4 (text / QAT mobile), llama
+    gemma4 (text / QAT mobile), llama, bitnet (packed 1.58-bit safetensors; ReLU² and sub-layer RMSNorm)
       Chat from a GGUF file: qwen3, qwen3_5 (text; architecture qwen35), lfm2
       Embeddings from a Hugging Face folder: bidirectional gemma3 text (EmbeddingGemma; safetensors plus 2_Dense and 3_Dense)
+      Embeddings from GGUF: bitnet_embedding (Qwen3 backbone, per-projection RMSNorm, last-token pool, L2)
       Embeddings from GGUF or ONNX: bert encoder (bert / roberta / xlm-roberta)
       Speech from a Hugging Face folder (config.json + *.safetensors): whisper (openai/whisper-*)
       Speech synthesis from a Piper voice folder (*.onnx + *.onnx.json): piper
@@ -59,7 +62,7 @@ public final class ModelSupport {
     Not supported: Qwen2 / Qwen2.5, Qwen3-Next, Qwen3.5 MoE, vision-language chat, YOLO26 m/l/x, P2/P6, YOLOE, Gemma 1 / 2, \
     Gemma 4 vision/audio towers, Mistral / Mixtral, Phi, MoE, GGUF Llama / Gemma, Hugging Face BERT safetensors, \
     CTranslate2 / faster-whisper model.bin, Whisper GGUF / ONNX, ONNX Runtime Piper execution, \
-    tiny-voca .pt pickle, \
+    tiny-voca .pt pickle, BitNet Gemma embeddings (bitnet-embedding-270m), BitNet GGUF chat, \
     unsupervised fastText word vectors, JNI fastText bindings.""";
 
   private static final Pattern HF_CLASS_SUFFIX = Pattern.compile(
@@ -82,6 +85,37 @@ public final class ModelSupport {
     Selection selected = resolve(requireNonNull(config, "config"));
     rejectIncompatibleSource(selected, requireNonNull(source, "source"), config);
     return selected;
+  }
+
+  /**
+   * Resolves a GGUF whose tensors include BitNet per-projection input norms.
+   * A Qwen3 backbone becomes {@code bitnet_embedding}. A Gemma 3 backbone is rejected.
+   *
+   * @param architectureHint {@code general.architecture}
+   * @return embedding selection
+   * @throws com.igormaznitsa.nanollvm.exceptions.UnsupportedModelException when the backbone is not
+   *                                                                        the Qwen3 embedding graph
+   * @since 1.6.0
+   */
+  public static Selection requireBitnetEmbeddingGguf(final String architectureHint) {
+    String hint = normalize(architectureHint);
+    Selection selected;
+    if ("qwen3".equals(hint) || "qwen3_text".equals(hint)) {
+      selected = new Selection(ARCH_BITNET_EMBEDDING, Kind.EMBEDDING);
+    } else if ("gemma3".equals(hint) || "gemma3_text".equals(hint)) {
+      throw unsupported(
+        "BitNet embeddings on a Gemma 3 backbone (bitnet-embedding-270m) are not implemented. "
+          + "This library loads the Qwen3 backbone (bitnet-embedding-0.6b).",
+        architectureHint,
+        List.of());
+    } else {
+      throw unsupported(
+        "BitNet per-projection norms are not implemented for GGUF architecture '%s'."
+          .formatted(blank(architectureHint)),
+        architectureHint,
+        List.of());
+    }
+    return applyForcedArchitecture(selected, hint, List.of());
   }
 
   /**
@@ -177,8 +211,15 @@ public final class ModelSupport {
       && name.toString().toLowerCase(ROOT).endsWith(".gguf");
   }
 
+  private static boolean isBitnetEmbeddingName(final String name) {
+    return normalize(name).contains("bitnet_embedding");
+  }
+
   private static boolean isEmbeddingGguf(final Path file) {
     try {
+      if (isBitnetEmbeddingName(GgufReader.peekMetadata(file, "general.name"))) {
+        return true;
+      }
       Verdict verdict = classifyToken(normalize(GgufReader.peekArchitecture(file)));
       return verdict != null && verdict.supported() && verdict.selection().isEmbedding();
     } catch (IOException | RuntimeException ignored) {
@@ -250,7 +291,7 @@ public final class ModelSupport {
    * speakers, and a symbol inventory) or a GGUF whose architecture is {@code tiny-voca},
    * without loading weights.
    *
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static boolean isTinyVocaCheckpoint(final Path path) {
     Path file = requireNonNull(path, "path").toAbsolutePath().normalize();
@@ -604,7 +645,7 @@ public final class ModelSupport {
     String forcedId = normalizeForcedAlias(forced);
     if (forcedId == null) {
       throw unsupported(
-        "'%s' is not a valid -D%s value (use qwen3, qwen3_5, gemma3, gemma4, llama, lfm2, bert, whisper, or piper)."
+        "'%s' is not a valid -D%s value (use qwen3, qwen3_5, gemma3, gemma4, llama, bitnet, bitnet_embedding, lfm2, bert, whisper, or piper)."
           .formatted(forced, PROP_ARCH),
         modelType,
         architectures);
@@ -657,6 +698,20 @@ public final class ModelSupport {
     if (ARCH_LFM2.equals(id) && source != Source.GGUF) {
       throw unsupported(
         "LFM2 loads from a .gguf file only, not from Hugging Face safetensors or ONNX.",
+        modelType,
+        architectures);
+    }
+    if (ARCH_BITNET.equals(id) && source != Source.HF_SAFETENSORS) {
+      throw unsupported(
+        "BitNet chat loads from a Hugging Face folder of packed 1.58-bit safetensors "
+          + "(config.json + model.safetensors), not from GGUF or ONNX.",
+        modelType,
+        architectures);
+    }
+    if (ARCH_BITNET_EMBEDDING.equals(id) && source != Source.GGUF) {
+      throw unsupported(
+        "BitNet embeddings load from the I2_S GGUF (bitnet-embeddings-0.6b-bf16-i2_s.gguf), "
+          + "not from safetensors or ONNX.",
         modelType,
         architectures);
     }
@@ -759,6 +814,12 @@ public final class ModelSupport {
     }
     if (isLlama(token)) {
       return Verdict.ok(ARCH_LLAMA, Kind.CHAT);
+    }
+    if (token.equals("bitnet")) {
+      return Verdict.ok(ARCH_BITNET, Kind.CHAT);
+    }
+    if (token.equals("bitnet_embedding") || token.equals("bitnet_embeddings")) {
+      return Verdict.ok(ARCH_BITNET_EMBEDDING, Kind.EMBEDDING);
     }
     if (token.startsWith("llama4")) {
       return Verdict.rejected(
@@ -927,6 +988,8 @@ public final class ModelSupport {
       case ARCH_GEMMA3_EMBEDDING -> ARCH_GEMMA3_EMBEDDING;
       case ARCH_GEMMA4, "gemma4_text" -> ARCH_GEMMA4;
       case ARCH_LLAMA, "llama2", "llama3" -> ARCH_LLAMA;
+      case ARCH_BITNET -> ARCH_BITNET;
+      case ARCH_BITNET_EMBEDDING, "bitnet-embedding", "bitnet_embeddings" -> ARCH_BITNET_EMBEDDING;
       case ARCH_LFM2, "lfm2.5", "lfm2_5" -> ARCH_LFM2;
       case ARCH_BERT, "roberta", "xlm-roberta", "xlm_roberta" -> ARCH_BERT;
       case ARCH_WHISPER -> ARCH_WHISPER;

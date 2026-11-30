@@ -96,6 +96,27 @@ public final class GgufReader implements AutoCloseable, GgufTokenizerSource {
   }
 
   /**
+   * Reads one string metadata value from a prefix (at most 4 MiB). Stops at the first match so a
+   * key stored before the vocabulary is not forced to walk every token.
+   *
+   * @param key metadata key, such as {@code general.name}
+   * @return the string, or empty when the key is absent or not a string
+   * @since 1.6.0
+   */
+  public static String peekMetadata(final Path path, final String key) throws IOException {
+    requireNonNull(key, "key");
+    Path file = requireNonNull(path, "path").toAbsolutePath().normalize();
+    try (FileChannel channel = FileChannel.open(file)) {
+      long size = channel.size();
+      if (size < 16) {
+        throw new IOException("not a GGUF file (too small): " + file);
+      }
+      ByteBuffer prefix = ChannelBytes.readHeap(channel, Math.min(size, ARCHITECTURE_PEEK_BYTES));
+      return readMetadataString(prefix, file, key);
+    }
+  }
+
+  /**
    * Reads {@code general.architecture} from a metadata prefix (at most 4 MiB). Does not copy tensor
    * weights.
    *
@@ -143,27 +164,42 @@ public final class GgufReader implements AutoCloseable, GgufTokenizerSource {
     return rem == 0 ? offset : offset + (alignment - rem);
   }
 
-  private static String readArchitecture(final ByteBuffer map, final Path path) throws IOException {
-    int magic = map.getInt(0);
-    if (magic != GGUF_MAGIC) {
-      throw new IOException("not a GGUF file (bad magic): " + path);
-    }
-    int version = map.getInt(4);
-    if (version != 2 && version != 3) {
-      throw new IOException("unsupported GGUF version " + version + " in " + path);
-    }
-
-    Cursor cursor = new Cursor(map, ResourceLimits.current(), 8);
+  private static String readMetadataString(
+    final ByteBuffer map,
+    final Path path,
+    final String key
+  ) throws IOException {
+    Cursor cursor = metadataCursor(map, path);
     try {
-      long tensorCount = cursor.readU64();
       long kvCount = cursor.readU64();
-      if (tensorCount < 0 || tensorCount > 1_000_000 || kvCount < 0 || kvCount > 1_000_000) {
+      if (kvCount < 0 || kvCount > 1_000_000) {
         throw new IOException("invalid GGUF counts in " + path);
       }
       for (long i = 0; i < kvCount; i++) {
-        String key = cursor.readString();
+        String name = cursor.readString();
         Object value = cursor.readValue(cursor.readU32AsInt());
-        if (META_ARCHITECTURE.equals(key) && value instanceof String architecture) {
+        if (key.equals(name)) {
+          return value instanceof String text ? text : "";
+        }
+      }
+      return "";
+    } catch (IllegalStateException truncated) {
+      throw new IOException("GGUF metadata prefix too small to read " + key + ": " + path,
+        truncated);
+    }
+  }
+
+  private static String readArchitecture(final ByteBuffer map, final Path path) throws IOException {
+    Cursor cursor = metadataCursor(map, path);
+    try {
+      long kvCount = cursor.readU64();
+      if (kvCount < 0 || kvCount > 1_000_000) {
+        throw new IOException("invalid GGUF counts in " + path);
+      }
+      for (long i = 0; i < kvCount; i++) {
+        String name = cursor.readString();
+        Object value = cursor.readValue(cursor.readU32AsInt());
+        if (META_ARCHITECTURE.equals(name) && value instanceof String architecture) {
           return architecture;
         }
       }
@@ -172,6 +208,23 @@ public final class GgufReader implements AutoCloseable, GgufTokenizerSource {
       throw new IOException(
         "GGUF metadata prefix too small to read general.architecture: " + path, truncated);
     }
+  }
+
+  private static Cursor metadataCursor(final ByteBuffer map, final Path path) throws IOException {
+    int magic = map.getInt(0);
+    if (magic != GGUF_MAGIC) {
+      throw new IOException("not a GGUF file (bad magic): " + path);
+    }
+    int version = map.getInt(4);
+    if (version != 2 && version != 3) {
+      throw new IOException("unsupported GGUF version " + version + " in " + path);
+    }
+    Cursor cursor = new Cursor(map, ResourceLimits.current(), 8);
+    long tensorCount = cursor.readU64();
+    if (tensorCount < 0 || tensorCount > 1_000_000) {
+      throw new IOException("invalid GGUF counts in " + path);
+    }
+    return cursor;
   }
 
   private long parseContainer(final ByteBuffer map, final long size) throws IOException {

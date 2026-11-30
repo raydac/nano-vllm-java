@@ -65,3 +65,9 @@ models/YOLO26n/**/*.onnx
 /models/EmbeddingGemma-300M/tokenizer.json
 /models/EmbeddingGemma-300M/tokenizer.model
 /models/EmbeddingGemma-300M/tokenizer_config.json
+/models/bitnet-b1.58-2B-4T/config.json
+/models/bitnet-b1.58-2B-4T/generation_config.json
+/models/bitnet-b1.58-2B-4T/model.safetensors
+/models/bitnet-b1.58-2B-4T/special_tokens_map.json
+/models/bitnet-b1.58-2B-4T/tokenizer.json
+/models/bitnet-b1.58-2B-4T/tokenizer_config.json

@@ -86,6 +86,30 @@ try (LlmModel model = LlmModelFactory.make(Path.of("models/EmbeddingGemma-300M")
 
 The library does not add those prefixes. Retrieval, clustering, and classification each have their own prefix in `config_sentence_transformers.json`. The first 512, 256, or 128 values can be kept and normalized again when a shorter vector is enough. Pass the folder to `EmbeddingsHelloWorld` to print a vector; that sample adds the search-query prefix when the folder name contains `embeddinggemma`.
 
+## BitNet b1.58 2B (optional, chat)
+
+[microsoft/bitnet-b1.58-2B-4T](https://huggingface.co/microsoft/bitnet-b1.58-2B-4T) — packed 1.58-bit chat weights (MIT, not gated). About **1.2 GB** on disk. Loading expands the ternary matrices to float32, so use about **12 GB** of heap. Chat turns use the Llama 3 header format from the tokenizer.
+
+```bash
+./models/download-bitnet-b1.58-2b-4t.sh
+```
+
+Windows: `.\models\download-bitnet-b1.58-2b-4t.ps1` or `models\download-bitnet-b1.58-2b-4t.cmd`.
+
+Creates `models/bitnet-b1.58-2B-4T/`.
+
+## BitNet embedding 0.6B (optional, embeddings)
+
+[microsoft/bitnet-embedding-0.6b](https://huggingface.co/microsoft/bitnet-embedding-0.6b) — Qwen3-backbone BitNet embeddings in one I2_S GGUF (MIT, not gated). About **410 MB**. The vector is the last token, then L2-normalized (1024 values). Put the task prefix on a query yourself; documents do not need one. The library appends the end-of-sequence token. The Gemma-backbone 270M file is not loaded.
+
+```bash
+./models/download-bitnet-embedding-0.6b.sh
+```
+
+Windows: `.\models\download-bitnet-embedding-0.6b.ps1` or `models\download-bitnet-embedding-0.6b.cmd`.
+
+Creates `models/bitnet-embeddings-0.6b-bf16-i2_s.gguf`.
+
 ## Gemma4-E2B-IT-QAT-Mobile (optional)
 
 [google/gemma-4-E2B-it-qat-mobile-transformers](https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers)

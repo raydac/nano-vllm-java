@@ -71,6 +71,20 @@ public final class BundledModels {
   public static final String EMBEDDING_GEMMA_300M =
     DEFAULT_MODELS_DIR + "/EmbeddingGemma-300M";
   /**
+   * Packed BitNet b1.58 2B chat folder under {@link #DEFAULT_MODELS_DIR}.
+   *
+   * @since 1.6.0
+   */
+  public static final String BITNET_B1_58_2B =
+    DEFAULT_MODELS_DIR + "/bitnet-b1.58-2B-4T";
+  /**
+   * BitNet 0.6B embedding GGUF under {@link #DEFAULT_MODELS_DIR}.
+   *
+   * @since 1.6.0
+   */
+  public static final String BITNET_EMBEDDING_0_6B =
+    DEFAULT_MODELS_DIR + "/bitnet-embeddings-0.6b-bf16-i2_s.gguf";
+  /**
    * Bundled OpenAI Whisper-base safetensors folder under {@link #DEFAULT_MODELS_DIR}.
    *
    * @since 1.3.0
@@ -99,14 +113,14 @@ public final class BundledModels {
   /**
    * Bundled Tiny Voca English folder under {@link #DEFAULT_MODELS_DIR}.
    *
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static final String TINY_VOCA =
     DEFAULT_MODELS_DIR + "/tiny-voca";
   /**
    * Bundled Tiny Voca Russian folder under {@link #DEFAULT_MODELS_DIR}.
    *
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static final String TINY_VOCA_RU =
     DEFAULT_MODELS_DIR + "/tiny-voca-ru";

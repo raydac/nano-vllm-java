@@ -1004,7 +1004,7 @@ public final class Config {
      *
      * @param spec inventory and acoustic sizes; must not be {@code null}
      * @return blueprint with {@link #tinyVoca()} set and {@link #isTinyVoca()} true
-     * @since 1.5.1
+     * @since 1.6.0
      */
     public static HfConfig forTinyVoca(final TinyVocaSpec spec) {
       requireNonNull(spec, "spec");
@@ -1377,7 +1377,7 @@ public final class Config {
     /**
      * {@code true} when this blueprint is a tiny-voca text-to-speech model.
      *
-     * @since 1.5.1
+     * @since 1.6.0
      */
     public boolean isTinyVoca() {
       return this.tinyVoca != null;

@@ -111,6 +111,14 @@ class ExampleModelMenuTest {
   }
 
   @Test
+  void catalogIncludesBitNet() {
+    assertTrue(Example.catalog().stream()
+      .anyMatch(choice -> choice.label().contains("BitNet b1.58 2B")));
+    assertTrue(Example.catalog().stream()
+      .anyMatch(choice -> choice.label().contains("BitNet embedding 0.6B")));
+  }
+
+  @Test
   void catalogIncludesOrnithQwen35Gguf() {
     assertTrue(Example.catalog().stream()
       .anyMatch(choice -> choice.label().contains("Ornith-1.5-9B")));

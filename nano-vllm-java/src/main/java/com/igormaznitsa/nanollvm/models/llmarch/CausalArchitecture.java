@@ -18,7 +18,7 @@ import com.igormaznitsa.nanollvm.models.llmcontainer.ContainerCatalog;
  */
 abstract sealed class CausalArchitecture implements ArchitectureProcessor
   permits Qwen3Processor, Qwen35Processor, Gemma3Processor, Gemma4Processor, LlamaProcessor,
-  Lfm2Processor {
+  Lfm2Processor, BitNetProcessor {
 
   /**
    * Chat families are never embedding encoders.

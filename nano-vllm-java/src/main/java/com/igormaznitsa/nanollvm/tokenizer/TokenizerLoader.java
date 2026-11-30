@@ -322,6 +322,10 @@ final class TokenizerLoader {
       || vocab.containsKey("<|im_start|>")) {
       return ChatFormat.CHATML;
     }
+    if ((chatTemplate != null && chatTemplate.contains("<|start_header_id|>"))
+      || (vocab.containsKey("<|start_header_id|>") && vocab.containsKey("<|eot_id|>"))) {
+      return ChatFormat.LLAMA3;
+    }
     if (tokenizerRoot != null && usesMetaspace(tokenizerRoot, vocab)
       && vocab.containsKey("<bos>")) {
       return ChatFormat.TURN_BASED;

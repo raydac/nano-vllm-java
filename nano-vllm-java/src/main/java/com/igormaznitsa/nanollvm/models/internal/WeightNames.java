@@ -35,6 +35,18 @@ public final class WeightNames {
    */
   public static final String ARCH_LLAMA = "llama";
   /**
+   * Packed BitNet b1.58 causal chat ({@code model_type} {@code bitnet}).
+   *
+   * @since 1.6.0
+   */
+  public static final String ARCH_BITNET = "bitnet";
+  /**
+   * BitNet embedding GGUF on a Qwen3 backbone (per-projection input norms, last-token pool).
+   *
+   * @since 1.6.0
+   */
+  public static final String ARCH_BITNET_EMBEDDING = "bitnet_embedding";
+  /**
    * Hugging Face / GGUF architecture id for BERT embedding graphs.
    *
    * @since 1.1.0
@@ -55,7 +67,7 @@ public final class WeightNames {
   /**
    * Tiny Voca source-filter text-to-speech ({@code config.json} plus safetensors, GGUF, or ONNX).
    *
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static final String ARCH_TINY_VOCA = "tiny_voca";
   /**
@@ -118,6 +130,18 @@ public final class WeightNames {
   public static final String K_NORM_WEIGHT = "k_norm.weight";
   public static final String GATE_UP_PROJ_WEIGHT = "gate_up_proj.weight";
   public static final String DOWN_PROJ_WEIGHT = "down_proj.weight";
+  /**
+   * RMSNorm on the attention output, before the BitNet output projection.
+   *
+   * @since 1.6.0
+   */
+  public static final String ATTN_SUB_NORM = "attn_sub_norm.weight";
+  /**
+   * RMSNorm on the gated MLP product, before the BitNet down projection.
+   *
+   * @since 1.6.0
+   */
+  public static final String FFN_SUB_NORM = "ffn_sub_norm.weight";
 
   public static final Map<String, Object[]> PACKED_MODULES_MAPPING = Map.of(
     "q_proj", new Object[] {QKV_PROJ, "q"},

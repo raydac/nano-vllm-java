@@ -60,7 +60,9 @@ public final class ModelBinding {
    */
   public static BoundModel bindGguf(final ContainerCatalog catalog) {
     requireNonNull(catalog, "catalog");
-    ModelSupport.Selection selected = ModelSupport.requireGguf(catalog.architectureHint());
+    ModelSupport.Selection selected = catalog.hasTensor("blk.0.attn_q_norm_in.weight")
+      ? ModelSupport.requireBitnetEmbeddingGguf(catalog.architectureHint())
+      : ModelSupport.requireGguf(catalog.architectureHint());
     return ArchitectureProcessors.of(selected.architectureId()).bind(catalog, selected);
   }
 

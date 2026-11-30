@@ -262,6 +262,7 @@ public final class OptionalModelAssumptions {
       return stream
         .filter(OptionalModelAssumptions::isGgufFile)
         .filter(path -> architecture.equals(peekArchitecture(path)))
+          .filter(path -> !ModelSupport.isEmbeddingCheckpoint(path))
         .findFirst();
     } catch (IOException | RuntimeException ignored) {
       return Optional.empty();

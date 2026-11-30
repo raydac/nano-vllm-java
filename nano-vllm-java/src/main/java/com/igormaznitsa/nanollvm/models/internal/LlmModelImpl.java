@@ -607,6 +607,9 @@ public final class LlmModelImpl extends LlmModel {
     if (WeightNames.ARCH_GEMMA3_EMBEDDING.equals(this.architectureName())) {
       return this.wrapEnds(pieces, "<bos>", "<eos>");
     }
+    if (WeightNames.ARCH_BITNET_EMBEDDING.equals(this.architectureName())) {
+      return this.appendEos(pieces);
+    }
     return this.wrapClsSep(pieces);
   }
 
@@ -621,6 +624,20 @@ public final class LlmModelImpl extends LlmModel {
       ids[i + 1] = pieces.get(i);
     }
     ids[ids.length - 1] = eos;
+    return ids;
+  }
+
+  private int[] appendEos(final List<Integer> pieces) {
+    int eos = this.tokenizer.eosTokenId();
+    boolean alreadyClosed = !pieces.isEmpty() && pieces.getLast() == eos;
+    int length = pieces.size() + (alreadyClosed ? 0 : 1);
+    int[] ids = new int[length];
+    for (int i = 0; i < pieces.size(); i++) {
+      ids[i] = pieces.get(i);
+    }
+    if (!alreadyClosed) {
+      ids[ids.length - 1] = eos;
+    }
     return ids;
   }
 

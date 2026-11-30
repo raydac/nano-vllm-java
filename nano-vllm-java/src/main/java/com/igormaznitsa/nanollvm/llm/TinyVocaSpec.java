@@ -43,7 +43,7 @@ import java.util.Set;
  * @param symbols           inventory in id order, including pauses and {@code <unk>}
  * @param speakers          voice names in id order
  * @param language          {@code ru} when the inventory has Russian palatal phones, otherwise {@code en}
- * @since 1.5.1
+ * @since 1.6.0
  */
 public record TinyVocaSpec(
   int sampleRate,
@@ -118,7 +118,7 @@ public record TinyVocaSpec(
    * @param json checkpoint {@code config.json}; must not be {@code null}
    * @return parsed blueprint
    * @throws IllegalArgumentException if the text is not a tiny-voca config
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static TinyVocaSpec parse(final String json) {
     Map<String, Object> root = Json.parseObject(requireNonNull(json, "json"));
@@ -171,7 +171,7 @@ public record TinyVocaSpec(
   /**
    * @param json raw {@code config.json} text
    * @return {@code true} when the text has the tiny-voca hyperparameter shape
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public static boolean looksLike(final String json) {
     if (json == null || json.isBlank()) {
@@ -284,7 +284,7 @@ public record TinyVocaSpec(
   /**
    * @param symbol inventory token
    * @return id, or {@code -1} when {@code symbol} is absent
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public int symbolId(final String symbol) {
     for (int i = 0; i < this.symbols.size(); i++) {
@@ -298,7 +298,7 @@ public record TinyVocaSpec(
   /**
    * @param id inventory id
    * @return {@code true} when the id is a pause (special or punctuation), not {@code <unk>}
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public boolean isPause(final int id) {
     return id >= 0 && id < this.symbols.size() && PAUSES.contains(this.symbols.get(id));
@@ -307,7 +307,7 @@ public record TinyVocaSpec(
   /**
    * @param id inventory id
    * @return {@code true} when the id is a vowel phone
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public boolean isVowel(final int id) {
     return id >= 0 && id < this.symbols.size() && VOWELS.contains(this.symbols.get(id));
@@ -316,7 +316,7 @@ public record TinyVocaSpec(
   /**
    * @param name voice name from {@link #speakers()}
    * @return speaker id, or {@code -1} when the name is unknown
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public int voiceIndex(final String name) {
     if (name == null || name.isBlank()) {
@@ -338,7 +338,7 @@ public record TinyVocaSpec(
 
   /**
    * @return {@code true} when {@link #language()} is Russian
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public boolean isRussian() {
     return "ru".equals(this.language);
@@ -348,7 +348,7 @@ public record TinyVocaSpec(
    * Harmonic cepstrum width, including the per-subframe gain bins.
    *
    * @return output features of {@code vocoder.harmonic}
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public int harmonicBins() {
     return this.cepCausal + this.cepAnti + this.hop / this.synthHop;
@@ -358,7 +358,7 @@ public record TinyVocaSpec(
    * Noise cepstrum width, including the per-subframe gain bins.
    *
    * @return output features of {@code vocoder.noise}
-   * @since 1.5.1
+   * @since 1.6.0
    */
   public int noiseBins() {
     return this.noiseCep + this.hop / this.noiseHop;

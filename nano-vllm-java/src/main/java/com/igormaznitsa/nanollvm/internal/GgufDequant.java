@@ -43,6 +43,11 @@ public final class GgufDequant {
   public static final int TYPE_BF16 = 30;
   public static final int TYPE_TQ1_0 = 34;
   public static final int TYPE_TQ2_0 = 35;
+  /**
+   * Ternary I2_S from bitnet.cpp. That fork registers this id; the slots between
+   * {@link #TYPE_TQ2_0} and {@link #TYPE_MXFP4} are unused here.
+   */
+  public static final int TYPE_I2_S = 36;
   public static final int TYPE_MXFP4 = 39;
   public static final int TYPE_NVFP4 = 40;
   public static final int TYPE_Q1_0 = 41;
@@ -61,6 +66,8 @@ public final class GgufDequant {
   public static final int QK_NVFP4 = 64;
   public static final int QK_NVFP4_SUB = 16;
   public static final int QK_K = 256;
+  public static final int QK_I2_S = 128;
+  public static final int I2_S_TAIL = 32;
   public static final int BLOCK_Q1_0 = 2 + QK1_0 / 8;
   public static final int BLOCK_Q2_0 = 2 + QK2_0 / 4;
   public static final int BLOCK_Q4_0 = 2 + QK4_0 / 2;
@@ -146,6 +153,7 @@ public final class GgufDequant {
       case TYPE_IQ4_XS -> BLOCK_IQ4_XS;
       case TYPE_TQ1_0 -> BLOCK_TQ1_0;
       case TYPE_TQ2_0 -> BLOCK_TQ2_0;
+      case TYPE_I2_S -> QK_I2_S / 4;
       default -> throw new UnsupportedOperationException("unsupported GGML type " + ggmlType);
     };
   }
@@ -161,11 +169,18 @@ public final class GgufDequant {
       case TYPE_Q2_K, TYPE_Q3_K, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_K,
            TYPE_IQ2_XXS, TYPE_IQ2_XS, TYPE_IQ2_S, TYPE_IQ3_XXS, TYPE_IQ3_S,
            TYPE_IQ1_S, TYPE_IQ1_M, TYPE_IQ4_XS, TYPE_TQ1_0, TYPE_TQ2_0 -> QK_K;
+      case TYPE_I2_S -> QK_I2_S;
       default -> throw new UnsupportedOperationException("unsupported GGML type " + ggmlType);
     };
   }
 
   public static long packedByteLength(final int ggmlType, final long numel) {
+    if (ggmlType == TYPE_I2_S) {
+      if (numel < 0 || (numel & 3L) != 0L) {
+        throw new IllegalArgumentException("I2_S numel must be a non-negative multiple of 4");
+      }
+      return numel / 4 + I2_S_TAIL;
+    }
     int blockElems = typeBlockElems(ggmlType);
     int blockBytes = typeBlockSize(ggmlType);
     long blocks = (numel + blockElems - 1) / blockElems;
@@ -253,8 +268,40 @@ public final class GgufDequant {
         QK1_0, BLOCK_Q1_0, GgufIqDequant::dequantOneQ1_0);
       case TYPE_Q2_0 -> dequantizeBlockedRange(packed, numel, elemStart, elemCount, dst, dstOff,
         QK2_0, BLOCK_Q2_0, GgufIqDequant::dequantOneQ2_0);
+      case TYPE_I2_S -> dequantizeI2s(packed, numel, elemStart, elemCount, dst, dstOff);
       default -> throw new UnsupportedOperationException("unsupported GGML type " + ggmlType);
     }
+  }
+
+  private static void dequantizeI2s(
+      final byte[] packed,
+      final int numel,
+      final int elemStart,
+      final int elemCount,
+      final float[] dst,
+      final int dstOff
+  ) {
+    int packedBytes = numel / 4;
+    if (packed.length < packedBytes + 4) {
+      throw new IllegalArgumentException("I2_S buffer is missing its scale tail");
+    }
+    float scale = Float.intBitsToFloat(i32LE(packed, packedBytes));
+    for (int i = 0; i < elemCount; i++) {
+      dst[dstOff + i] = i2sTrit(packed, elemStart + i) * scale;
+    }
+  }
+
+  private static float i2sTrit(final byte[] packed, final int index) {
+    int block = index / QK_I2_S;
+    int within = index - block * QK_I2_S;
+    int group = within / 32;
+    int groupPos = within - group * 32;
+    int code = (packed[block * 32 + groupPos] >> (6 - 2 * group)) & 3;
+    return switch (code) {
+      case 0 -> -1f;
+      case 2 -> 1f;
+      default -> 0f;
+    };
   }
 
   private static void dequantizeBlockedRange(

@@ -1611,6 +1611,10 @@ public final class Example {
         BundledModels.ORNITH_1_5_9B_GGUF,
         "Run models/download-ornith-1.5-9b-gguf.sh"),
       choice(
+        "BitNet b1.58 2B (chat, safetensors, ~1.2GB file, ~12GB heap)",
+        BundledModels.BITNET_B1_58_2B,
+        "Run models/download-bitnet-b1.58-2b-4t.sh"),
+      choice(
         "SmolLM2-135M-Instruct-ONNX (compact onnx demo)",
         BundledModels.SMOLLM2_135M_INSTRUCT_ONNX,
         "Run models/download-smollm2-135m-instruct-onnx.sh"),
@@ -1634,6 +1638,10 @@ public final class Example {
         "EmbeddingGemma-300M (embeddings, safetensors, ~1.2GB)",
         BundledModels.EMBEDDING_GEMMA_300M,
         "Run models/download-embeddinggemma-300m.sh (HF license + HF_TOKEN)"),
+      choice(
+        "BitNet embedding 0.6B (embeddings, gguf, ~410MB)",
+        BundledModels.BITNET_EMBEDDING_0_6B,
+        "Run models/download-bitnet-embedding-0.6b.sh"),
       choice(
         "whisper-base (speech, safetensors, ~290MB)",
         BundledModels.WHISPER_BASE,
@@ -1734,6 +1742,8 @@ public final class Example {
     console.println("  ./models/download-xlm-roberta-base.sh  (XLM-RoBERTa ONNX embeddings)");
     console.println(
       "  ./models/download-embeddinggemma-300m.sh  (EmbeddingGemma, HF license + HF_TOKEN)");
+    console.println("  ./models/download-bitnet-b1.58-2b-4t.sh  (BitNet chat, ~1.2GB, ~12GB heap)");
+    console.println("  ./models/download-bitnet-embedding-0.6b.sh  (BitNet embeddings, ~410MB)");
     console.println("  ./models/download-whisper-base.sh      (speech-to-text, ~290MB)");
     console.println("  ./models/download-whisper-tiny.sh      (smaller speech-to-text, ~150MB)");
     console.println(
@@ -1966,6 +1976,11 @@ public final class Example {
       return "This checkpoint is EmbeddingGemma — LLM.builder then "
         + "generate(LlmInText, EMBEDDING). "
         + "A retrieval query starts with \"task: search result | query: \".";
+    }
+    if (name.contains("bitnet-embedding") || name.contains("bitnet_embedding")) {
+      return "This checkpoint is a BitNet embedding — LLM.builder then "
+        + "generate(LlmInText, EMBEDDING). "
+        + "Put the task prefix on a query yourself. The vector is the last token, L2-normalized.";
     }
     return "This checkpoint is a BERT-family embedding encoder — LLM.builder then "
       + "generate(LlmInText, EMBEDDING).";

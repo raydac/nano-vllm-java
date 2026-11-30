@@ -4,12 +4,14 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.5.1-SNAPSHOT] — Unreleased
+## [1.6.0-SNAPSHOT] — Unreleased
 
 Development snapshot after the **1.5.0** public release.
 
 ### Added
 
+- BitNet b1.58 chat loads from the packed Hugging Face folder (`microsoft/bitnet-b1.58-2B-4T`). `./models/download-bitnet-b1.58-2b-4t.sh` fetches it. Replies use the Llama 3 header turns. The file is about 1.2 GB; the unpacked weights need about 12 GB of heap.
+- BitNet embeddings load from the 0.6B I2_S GGUF (`microsoft/bitnet-embedding-0.6b`). `./models/download-bitnet-embedding-0.6b.sh` fetches it. The vector is the last token, L2-normalized. Put the task prefix on the text yourself. The Gemma-backbone 270M file is not loaded.
 - Tiny Voca speaks text to a WAV (`n4ze3m/tiny-voca` and the Russian `egnch/tiny-voca-ru` checkpoint). `./models/download-tiny-voca.sh` and `./models/download-tiny-voca-ru.sh` fetch the weights, and the interactive example lists both. The speaker, speed, pitch, and range are set with `optionalData` when the model is opened (`SYNTHESIS_VOICE`, `SYNTHESIS_SPEED`, `SYNTHESIS_PITCH`, `SYNTHESIS_RANGE`). Russian prepositions with no vowel, such as «в», stay in the audio and join the next word.
 
 ### Fixed

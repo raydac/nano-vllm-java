@@ -1,6 +1,8 @@
 package com.igormaznitsa.nanollvm.models.llmarch;
 
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BERT;
+import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BITNET;
+import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_BITNET_EMBEDDING;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_GEMMA3;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_GEMMA3_EMBEDDING;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_GEMMA4;
@@ -40,6 +42,8 @@ public final class ArchitectureProcessors {
       case ARCH_GEMMA3_EMBEDDING -> Gemma3EmbeddingProcessor.INSTANCE;
       case ARCH_GEMMA4 -> Gemma4Processor.INSTANCE;
       case ARCH_LLAMA -> LlamaProcessor.INSTANCE;
+      case ARCH_BITNET -> BitNetProcessor.INSTANCE;
+      case ARCH_BITNET_EMBEDDING -> BitNetEmbeddingProcessor.INSTANCE;
       case ARCH_LFM2 -> Lfm2Processor.INSTANCE;
       case ARCH_BERT -> BertProcessor.INSTANCE;
       case ARCH_WHISPER -> WhisperProcessor.INSTANCE;
