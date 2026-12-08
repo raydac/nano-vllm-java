@@ -455,6 +455,135 @@ final class YoloHead {
     return ranked.size() <= maxDetections ? ranked : ranked.subList(0, maxDetections);
   }
 
+  static DepthPicture depthPicture(
+    final float[] meters,
+    final int width,
+    final int height,
+    final YoloLetterbox letter
+  ) {
+    float scaleX = width / (float) letter.tensor().size(2);
+    float scaleY = height / (float) letter.tensor().size(1);
+    float originX = letter.padX() * scaleX;
+    float originY = letter.padY() * scaleY;
+    float spanX = Math.max(letter.sourceWidth() * letter.scale() * scaleX, 1f);
+    float spanY = Math.max(letter.sourceHeight() * letter.scale() * scaleY, 1f);
+    int left = Math.clamp((int) Math.floor(originX), 0, width - 1);
+    int top = Math.clamp((int) Math.floor(originY), 0, height - 1);
+    int right = Math.clamp((int) Math.ceil(originX + spanX), left + 1, width);
+    int bottom = Math.clamp((int) Math.ceil(originY + spanY), top + 1, height);
+    float min = Float.POSITIVE_INFINITY;
+    float max = Float.NEGATIVE_INFINITY;
+    for (int y = top; y < bottom; y++) {
+      for (int x = left; x < right; x++) {
+        float value = meters[y * width + x];
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+      }
+    }
+    float span = Math.max(max - min, 1e-6f);
+    int[] pixels = new int[letter.sourceWidth() * letter.sourceHeight()];
+    for (int y = 0; y < letter.sourceHeight(); y++) {
+      float depthY = originY + (y + 0.5f) * spanY / letter.sourceHeight();
+      for (int x = 0; x < letter.sourceWidth(); x++) {
+        float depthX = originX + (x + 0.5f) * spanX / letter.sourceWidth();
+        float value = sample(meters, width, height, depthX, depthY);
+        int gray = Math.clamp(Math.round((value - min) / span * 255f), 0, 255);
+        pixels[y * letter.sourceWidth() + x] = opaqueGray(gray);
+      }
+    }
+    return new DepthPicture(pixels, min, max);
+  }
+
+  private static float sample(
+    final float[] meters,
+    final int width,
+    final int height,
+    final float x,
+    final float y
+  ) {
+    float clampedX = Math.clamp(x, 0f, width - 1f);
+    float clampedY = Math.clamp(y, 0f, height - 1f);
+    int x0 = (int) Math.floor(clampedX);
+    int y0 = (int) Math.floor(clampedY);
+    int x1 = Math.min(x0 + 1, width - 1);
+    int y1 = Math.min(y0 + 1, height - 1);
+    float fx = clampedX - x0;
+    float fy = clampedY - y0;
+    return meters[y0 * width + x0] * (1f - fx) * (1f - fy)
+      + meters[y0 * width + x1] * fx * (1f - fy)
+      + meters[y1 * width + x0] * (1f - fx) * fy
+      + meters[y1 * width + x1] * fx * fy;
+  }
+
+  static int[] semanticPicture(
+    final float[] logits,
+    final int offset,
+    final int classes,
+    final int width,
+    final int height,
+    final YoloLetterbox letter
+  ) {
+    int[] chosen = new int[width * height];
+    for (int y = 0; y < height; y++) {
+      for (int x = 0; x < width; x++) {
+        chosen[y * width + x] = winningClass(logits, offset, classes, width, height, x, y);
+      }
+    }
+
+    float scaleX = width / (float) letter.tensor().size(2);
+    float scaleY = height / (float) letter.tensor().size(1);
+    float originX = letter.padX() * scaleX;
+    float originY = letter.padY() * scaleY;
+    float spanX = Math.max(letter.sourceWidth() * letter.scale() * scaleX, 1e-6f);
+    float spanY = Math.max(letter.sourceHeight() * letter.scale() * scaleY, 1e-6f);
+    int[] pixels = new int[letter.sourceWidth() * letter.sourceHeight()];
+    for (int y = 0; y < letter.sourceHeight(); y++) {
+      int srcY = classCell(originY, spanY, letter.sourceHeight(), height, y);
+      for (int x = 0; x < letter.sourceWidth(); x++) {
+        int srcX = classCell(originX, spanX, letter.sourceWidth(), width, x);
+        pixels[y * letter.sourceWidth() + x] = opaqueGray(chosen[srcY * width + srcX]);
+      }
+    }
+    return pixels;
+  }
+
+  private static int winningClass(
+    final float[] logits,
+    final int offset,
+    final int classes,
+    final int width,
+    final int height,
+    final int x,
+    final int y
+  ) {
+    int best = 0;
+    float bestValue = Float.NEGATIVE_INFINITY;
+    for (int c = 0; c < classes; c++) {
+      float value = logits[offset + (c * height + y) * width + x];
+      if (value > bestValue) {
+        bestValue = value;
+        best = c;
+      }
+    }
+    return best;
+  }
+
+  private static int classCell(
+    final float origin,
+    final float span,
+    final int sourceSize,
+    final int mapSize,
+    final int index
+  ) {
+    return Math.clamp(
+      (int) Math.floor(origin + (index + 0.5f) * span / sourceSize), 0, mapSize - 1);
+  }
+
+  private static int opaqueGray(final int level) {
+    int gray = Math.clamp(level, 0, 255);
+    return (0xff << 24) | (gray << 16) | (gray << 8) | gray;
+  }
+
   LlmOutput read(
     final List<Tensor> layers,
     final YoloLetterbox letter,
@@ -483,9 +612,20 @@ final class YoloHead {
     final MatmulRuntime runtime
   ) {
     Tensor[] feats = {layers.get(16), layers.get(19), layers.get(22)};
+    float minFloor = request.minProbability();
+    for (Float override : request.classMinProbabilities().values()) {
+      if (override < minFloor) {
+        minFloor = override;
+      }
+    }
+    float minLogit = minFloor <= 0f
+      ? Float.NEGATIVE_INFINITY
+      : minFloor >= 1f
+      ? Float.POSITIVE_INFINITY
+      : (float) Math.log(minFloor / (1.0 - minFloor)) - 1e-4f;
     List<Raw> raws = new ArrayList<>();
     for (int level = 0; level < this.levels.length; level++) {
-      this.levels[level].collect(feats[level], runtime, raws, this.task);
+      this.levels[level].collect(feats[level], runtime, raws, this.task, minLogit);
     }
     boolean namedFloors = !request.classMinProbabilities().isEmpty();
     List<Pick> picks = namedFloors
@@ -579,7 +719,8 @@ final class YoloHead {
       final Tensor feature,
       final MatmulRuntime runtime,
       final List<Raw> raws,
-      final YoloTask task
+      final YoloTask task,
+      final float minLogit
     ) {
       Tensor boxes = this.boxOut.forward(
         this.box1.forward(this.box0.forward(feature, runtime), runtime), runtime);
@@ -604,6 +745,16 @@ final class YoloHead {
       for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
           int at = y * width + x;
+          float maxLogit = Float.NEGATIVE_INFINITY;
+          for (int c = 0; c < classes; c++) {
+            float logit = scoreData[scoreOff + c * plane + at];
+            if (logit > maxLogit) {
+              maxLogit = logit;
+            }
+          }
+          if (maxLogit < minLogit) {
+            continue;
+          }
           float anchorX = x + 0.5f;
           float anchorY = y + 0.5f;
           float left = boxData[boxOff + at];
@@ -698,136 +849,7 @@ final class YoloHead {
     }
   }
 
-  static DepthPicture depthPicture(
-    final float[] meters,
-    final int width,
-    final int height,
-    final YoloLetterbox letter
-  ) {
-    float scaleX = width / (float) letter.tensor().size(2);
-    float scaleY = height / (float) letter.tensor().size(1);
-    float originX = letter.padX() * scaleX;
-    float originY = letter.padY() * scaleY;
-    float spanX = Math.max(letter.sourceWidth() * letter.scale() * scaleX, 1f);
-    float spanY = Math.max(letter.sourceHeight() * letter.scale() * scaleY, 1f);
-    int left = Math.clamp((int) Math.floor(originX), 0, width - 1);
-    int top = Math.clamp((int) Math.floor(originY), 0, height - 1);
-    int right = Math.clamp((int) Math.ceil(originX + spanX), left + 1, width);
-    int bottom = Math.clamp((int) Math.ceil(originY + spanY), top + 1, height);
-    float min = Float.POSITIVE_INFINITY;
-    float max = Float.NEGATIVE_INFINITY;
-    for (int y = top; y < bottom; y++) {
-      for (int x = left; x < right; x++) {
-        float value = meters[y * width + x];
-        min = Math.min(min, value);
-        max = Math.max(max, value);
-      }
-    }
-    float span = Math.max(max - min, 1e-6f);
-    int[] pixels = new int[letter.sourceWidth() * letter.sourceHeight()];
-    for (int y = 0; y < letter.sourceHeight(); y++) {
-      float depthY = originY + (y + 0.5f) * spanY / letter.sourceHeight();
-      for (int x = 0; x < letter.sourceWidth(); x++) {
-        float depthX = originX + (x + 0.5f) * spanX / letter.sourceWidth();
-        float value = sample(meters, width, height, depthX, depthY);
-        int gray = Math.clamp(Math.round((value - min) / span * 255f), 0, 255);
-        pixels[y * letter.sourceWidth() + x] = opaqueGray(gray);
-      }
-    }
-    return new DepthPicture(pixels, min, max);
-  }
-
-  private static float sample(
-    final float[] meters,
-    final int width,
-    final int height,
-    final float x,
-    final float y
-  ) {
-    float clampedX = Math.clamp(x, 0f, width - 1f);
-    float clampedY = Math.clamp(y, 0f, height - 1f);
-    int x0 = (int) Math.floor(clampedX);
-    int y0 = (int) Math.floor(clampedY);
-    int x1 = Math.min(x0 + 1, width - 1);
-    int y1 = Math.min(y0 + 1, height - 1);
-    float fx = clampedX - x0;
-    float fy = clampedY - y0;
-    return meters[y0 * width + x0] * (1f - fx) * (1f - fy)
-      + meters[y0 * width + x1] * fx * (1f - fy)
-      + meters[y1 * width + x0] * (1f - fx) * fy
-      + meters[y1 * width + x1] * fx * fy;
-  }
-
   record DepthPicture(int[] pixels, float minimum, float maximum) {
-  }
-
-  static int[] semanticPicture(
-    final float[] logits,
-    final int offset,
-    final int classes,
-    final int width,
-    final int height,
-    final YoloLetterbox letter
-  ) {
-    int[] chosen = new int[width * height];
-    for (int y = 0; y < height; y++) {
-      for (int x = 0; x < width; x++) {
-        chosen[y * width + x] = winningClass(logits, offset, classes, width, height, x, y);
-      }
-    }
-
-    float scaleX = width / (float) letter.tensor().size(2);
-    float scaleY = height / (float) letter.tensor().size(1);
-    float originX = letter.padX() * scaleX;
-    float originY = letter.padY() * scaleY;
-    float spanX = Math.max(letter.sourceWidth() * letter.scale() * scaleX, 1e-6f);
-    float spanY = Math.max(letter.sourceHeight() * letter.scale() * scaleY, 1e-6f);
-    int[] pixels = new int[letter.sourceWidth() * letter.sourceHeight()];
-    for (int y = 0; y < letter.sourceHeight(); y++) {
-      int srcY = classCell(originY, spanY, letter.sourceHeight(), height, y);
-      for (int x = 0; x < letter.sourceWidth(); x++) {
-        int srcX = classCell(originX, spanX, letter.sourceWidth(), width, x);
-        pixels[y * letter.sourceWidth() + x] = opaqueGray(chosen[srcY * width + srcX]);
-      }
-    }
-    return pixels;
-  }
-
-  private static int winningClass(
-    final float[] logits,
-    final int offset,
-    final int classes,
-    final int width,
-    final int height,
-    final int x,
-    final int y
-  ) {
-    int best = 0;
-    float bestValue = Float.NEGATIVE_INFINITY;
-    for (int c = 0; c < classes; c++) {
-      float value = logits[offset + (c * height + y) * width + x];
-      if (value > bestValue) {
-        bestValue = value;
-        best = c;
-      }
-    }
-    return best;
-  }
-
-  private static int classCell(
-    final float origin,
-    final float span,
-    final int sourceSize,
-    final int mapSize,
-    final int index
-  ) {
-    return Math.clamp(
-      (int) Math.floor(origin + (index + 0.5f) * span / sourceSize), 0, mapSize - 1);
-  }
-
-  private static int opaqueGray(final int level) {
-    int gray = Math.clamp(level, 0, 255);
-    return (0xff << 24) | (gray << 16) | (gray << 8) | gray;
   }
 
   private record Semantic(YoloConv conv, Conv2d project, int classes) {
@@ -844,7 +866,7 @@ final class YoloHead {
       final YoloLetterbox letter,
       final MatmulRuntime runtime
     ) {
-      Tensor logits = this.project.forward(this.conv.forward(feature, runtime));
+      Tensor logits = this.project.forward(this.conv.forward(feature, runtime), runtime);
       return new LlmOutImage(
         new ArgbImage(
           letter.sourceWidth(),
@@ -960,19 +982,14 @@ final class YoloHead {
       }
       int classes = this.bias.numel();
       float[] logits = new float[classes];
-      float[] matrix = this.weight.data();
-      int weightOff = this.weight.offset();
-      float[] bias = this.bias.data();
-      int biasOff = this.bias.offset();
+      float[] biasVec = this.bias.offset() == 0 ? this.bias.data() : this.bias.toFloatArray();
+      runtime.linearDecode1(
+        pooled, 0, this.weight.data(), this.weight.offset(), biasVec, logits, 0, channels, classes);
       float max = Float.NEGATIVE_INFINITY;
       for (int row = 0; row < classes; row++) {
-        float sum = bias[biasOff + row];
-        int base = weightOff + row * channels;
-        for (int c = 0; c < channels; c++) {
-          sum += matrix[base + c] * pooled[c];
+        if (logits[row] > max) {
+          max = logits[row];
         }
-        logits[row] = sum;
-        max = Math.max(max, sum);
       }
       float normalizer = 0f;
       for (int row = 0; row < classes; row++) {

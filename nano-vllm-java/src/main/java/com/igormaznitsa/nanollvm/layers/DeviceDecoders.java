@@ -30,17 +30,6 @@ public final class DeviceDecoders {
     return new LayerBuilder();
   }
 
-  public enum Shape {
-    HIGHWAY,
-    NORM_BRANCH,
-    PLAIN_BRANCH
-  }
-
-  public enum Activation {
-    SILU,
-    GELU
-  }
-
   public static void openFrame() {
     Step step = decoder();
     if (step != null) {
@@ -58,6 +47,17 @@ public final class DeviceDecoders {
   public static void flushFrame() {
     closeFrame();
     openFrame();
+  }
+
+  public enum Shape {
+    HIGHWAY,
+    NORM_BRANCH,
+    PLAIN_BRANCH
+  }
+
+  public enum Activation {
+    SILU,
+    GELU
   }
 
   @FunctionalInterface

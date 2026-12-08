@@ -44,6 +44,10 @@ public final class VectorSoftmax {
         max = score;
       }
     }
+    if (max == Float.NEGATIVE_INFINITY) {
+      java.util.Arrays.fill(scores, base, base + length, 0f);
+      return;
+    }
     FloatVector maxB = FloatVector.broadcast(SPECIES, max);
     FloatVector sumV = FloatVector.zero(SPECIES);
     float sum = 0f;
@@ -61,7 +65,7 @@ public final class VectorSoftmax {
       scores[base + i] = weight;
       sum += weight;
     }
-    float inv = 1f / sum;
+    float inv = sum == 0f ? 0f : 1f / sum;
     FloatVector invB = FloatVector.broadcast(SPECIES, inv);
     i = 0;
     for (; i < upper; i += LANES) {

@@ -27,6 +27,13 @@ import java.util.Set;
 final class TokenizerLoader {
 
   private static final String TOKENIZER_MODEL = "tokenizer.model";
+  private static final Set<String> THOUGHT_CONTROLS = Set.of(
+    "<think>",
+    "</think>",
+    "<|channel>",
+    "<channel|>",
+    "<|think|>"
+  );
 
   private TokenizerLoader() {
   }
@@ -51,14 +58,6 @@ final class TokenizerLoader {
       throw new ModelLoadException("failed to load tokenizer from " + modelDir, e);
     }
   }
-
-  private static final Set<String> THOUGHT_CONTROLS = Set.of(
-    "<think>",
-    "</think>",
-    "<|channel>",
-    "<channel|>",
-    "<|think|>"
-  );
 
   static Tokenizer fromJsonDocuments(
     final String tokenizerJson,

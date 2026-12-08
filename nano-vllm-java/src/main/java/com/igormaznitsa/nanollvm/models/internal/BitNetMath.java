@@ -27,21 +27,27 @@ public final class BitNetMath {
     int rows = hidden.numel() / last;
     float[] in = hidden.data();
     int off = hidden.offset();
-    float[] out = new float[hidden.numel()];
+    Tensor result = Tensor.uninitialized(hidden.shape());
+    float[] out = result.data();
     for (int row = 0; row < rows; row++) {
       int base = off + row * last;
       float peak = 0f;
       for (int i = 0; i < last; i++) {
-        peak = Math.max(peak, Math.abs(in[base + i]));
+        float abs = Math.abs(in[base + i]);
+        if (abs > peak) {
+          peak = abs;
+        }
       }
-      float scale = 127f / Math.max(peak, 1e-5f);
+      float denom = Math.max(peak, 1e-5f);
+      float scale = 127f / denom;
+      float invScale = denom / 127f;
       int dest = row * last;
       for (int i = 0; i < last; i++) {
         float rounded = Math.round(in[base + i] * scale);
-        out[dest + i] = Math.clamp(rounded, -128f, 127f) / scale;
+        out[dest + i] = Math.clamp(rounded, -128f, 127f) * invScale;
       }
     }
-    return Tensor.of(out, hidden.shape());
+    return result;
   }
 
   /**
@@ -62,7 +68,8 @@ public final class BitNetMath {
     int off = fused.offset();
     int[] shape = fused.shape();
     shape[shape.length - 1] = half;
-    float[] out = new float[rows * half];
+    Tensor result = Tensor.uninitialized(shape);
+    float[] out = result.data();
     for (int row = 0; row < rows; row++) {
       int base = off + row * last;
       int dest = row * half;
@@ -72,7 +79,27 @@ public final class BitNetMath {
         out[dest + i] = squared * in[base + half + i];
       }
     }
-    return Tensor.of(out, shape);
+    return result;
+  }
+
+  public static Tensor reluSquaredAndMul(final Tensor gate, final Tensor up) {
+    requireNonNull(gate, "gate");
+    requireNonNull(up, "up");
+    if (gate.numel() != up.numel()) {
+      throw new IllegalArgumentException("gate and up numel mismatch");
+    }
+    Tensor result = Tensor.uninitialized(gate.shape());
+    float[] g = gate.data();
+    float[] u = up.data();
+    float[] out = result.data();
+    int gOff = gate.offset();
+    int uOff = up.offset();
+    int n = gate.numel();
+    for (int i = 0; i < n; i++) {
+      float gv = g[gOff + i];
+      out[i] = gv > 0f ? gv * gv * u[uOff + i] : 0f;
+    }
+    return result;
   }
 
   /**

@@ -237,7 +237,7 @@ public class Linear {
     if (x.numel() % in != 0) {
       throw new IllegalArgumentException("x last dim mismatch");
     }
-    Tensor y = Tensor.zeros(rows, out);
+    Tensor y = Tensor.uninitialized(rows, out);
     float[] biasData = null;
     if (this.bias != null) {
       biasData = this.bias.offset() == 0 ? this.bias.data() : this.bias.toFloatArray();
@@ -272,7 +272,7 @@ public class Linear {
     final float scale,
     final MatmulRuntime matmul
   ) {
-    Tensor out = Tensor.zeros(values.shape());
+    Tensor out = Tensor.uninitialized(values.shape());
     float[] source = values.data();
     float[] dest = out.data();
     int off = values.offset();

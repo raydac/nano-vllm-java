@@ -838,9 +838,6 @@ public final class LlmModelFactory {
     return new LlmModelImpl(onnxFile, config, new WeightBag(Map.of()), yolo, tokenizer, options);
   }
 
-  private record Located(Path path, LlmModelType type) {
-  }
-
   private static LlmModel loadHf(
     final ModelFileBundle bundle,
     final LlmListener io,
@@ -1081,6 +1078,9 @@ public final class LlmModelFactory {
       options);
   }
 
+  private record Located(Path path, LlmModelType type) {
+  }
+
   /**
    * Fluent load configurator. Terminal {@link #make()} performs blocking I/O.
    *
@@ -1094,8 +1094,8 @@ public final class LlmModelFactory {
 
     private final Path modelPath;
     private final ModelFileSource source;
-    private LlmModelType modelType;
     private final Map<String, Object> optionalData = new LinkedHashMap<>();
+    private LlmModelType modelType;
     private LlmListener io = LlmListeners.silent();
     private boolean allowUnpackParameters;
     private Map<String, ?> options = Map.of();

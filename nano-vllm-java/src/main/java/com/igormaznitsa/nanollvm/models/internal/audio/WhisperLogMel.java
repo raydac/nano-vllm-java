@@ -43,7 +43,7 @@ public final class WhisperLogMel {
    */
   public static final int N_FRAMES = 3_000;
 
-  private static final int FREQ_BINS = N_FFT / 2;
+  private static final int FREQ_BINS = N_FFT / 2 + 1;
   private static final float[] HANN = hann();
   private static final SparseMel[] MEL_FILTERS = slaneyMelFilters(N_MELS);
   private static final ConcurrentHashMap<Integer, SparseMel[]> MEL_BY_BINS =
@@ -200,8 +200,8 @@ public final class WhisperLogMel {
     if (pcm.length > 0) {
       System.arraycopy(pcm, 0, padded, pad, pcm.length);
       for (int i = 0; i < pad; i++) {
-        padded[pad - 1 - i] = pcm[Math.min(i, pcm.length - 1)];
-        padded[pad + pcm.length + i] = pcm[Math.max(0, pcm.length - 1 - i)];
+        padded[pad - 1 - i] = pcm[Math.min(i + 1, pcm.length - 1)];
+        padded[pad + pcm.length + i] = pcm[Math.max(0, pcm.length - 2 - i)];
       }
     }
     float[] spec = new float[frames * FREQ_BINS];
@@ -212,7 +212,7 @@ public final class WhisperLogMel {
       float[] aRe = new float[fftSize];
       float[] aIm = new float[fftSize];
       for (int frame = start; frame < end; frame++) {
-        DFT.powerSpectrum(
+        DFT.powerSpectrumFull(
           padded,
           frame * HOP_LENGTH,
           HANN,
@@ -274,7 +274,7 @@ public final class WhisperLogMel {
   private static float[] hann() {
     float[] w = new float[N_FFT];
     for (int i = 0; i < N_FFT; i++) {
-      w[i] = 0.5f - 0.5f * (float) Math.cos(2.0 * Math.PI * i / (N_FFT - 1));
+      w[i] = 0.5f - 0.5f * (float) Math.cos(2.0 * Math.PI * i / N_FFT);
     }
     return w;
   }

@@ -130,10 +130,13 @@ public record Gemma3ForCausalLM(Gemma3Model model, ParallelLMHead lmHead) implem
       float ropeBase = sliding ? config.ropeLocalBaseFreq() : config.ropeTheta();
       int window = sliding ? config.slidingWindow() : 0;
       String p = selfAttn(layerIndex);
+      RotaryEmbedding rope = sliding
+        ? ropes.get(headDim, headDim, config.maxPositionEmbeddings(), ropeBase)
+        : WeightLayers.rope(ropes, config, headDim, ropeBase);
       return new Gemma3Attention(
         new Linear.Qkv(weights.require(p + QKV_PROJ_WEIGHT)),
         new Linear.Row(weights.require(p + O_PROJ_WEIGHT)),
-        ropes.get(headDim, headDim, config.maxPositionEmbeddings(), ropeBase),
+        rope,
         new Attention(numHeads, headDim, config.attentionScale(), numKvHeads, window, layerIndex),
         new RMSNorm(weights.require(p + Q_NORM_WEIGHT), config.rmsNormEps(), true),
         new RMSNorm(weights.require(p + K_NORM_WEIGHT), config.rmsNormEps(), true),

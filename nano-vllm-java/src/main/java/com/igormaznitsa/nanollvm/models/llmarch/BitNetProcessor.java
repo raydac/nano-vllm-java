@@ -40,12 +40,7 @@ final class BitNetProcessor extends CausalArchitecture {
       throw new IllegalArgumentException(
         "BitNet chat loads from a Hugging Face safetensors folder");
     }
-    return ModelLoader.assembleFromNamedTensors(
-      BitNetWeights.read(safetensors),
-      safetensors.label(),
-      bound.config(),
-      bound.schema(),
-      io);
+    return BitNetWeights.readPacked(safetensors, io);
   }
 
   @Override

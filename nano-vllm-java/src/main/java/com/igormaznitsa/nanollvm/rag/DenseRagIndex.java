@@ -6,6 +6,7 @@ import com.igormaznitsa.nanollvm.models.LlmInText;
 import com.igormaznitsa.nanollvm.models.LlmModality;
 import com.igormaznitsa.nanollvm.models.LlmModel;
 import com.igormaznitsa.nanollvm.models.LlmOutEmbedding;
+import com.igormaznitsa.nanollvm.tensor.VectorMath;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -349,11 +350,7 @@ public final class DenseRagIndex implements RagIndex {
   }
 
   private static double dot(final float[] a, final float[] b) {
-    double sum = 0.0;
-    for (int i = 0; i < a.length; i++) {
-      sum += (double) a[i] * b[i];
-    }
-    return sum;
+    return VectorMath.dot(a, 0, b, 0, a.length);
   }
 
   private static float[] encode(final LlmModel model, final String text) {

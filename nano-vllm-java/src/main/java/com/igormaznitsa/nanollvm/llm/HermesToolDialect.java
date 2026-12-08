@@ -72,7 +72,7 @@ final class HermesToolDialect implements ToolDialect {
   ) {
     String specs = tools.stream().map(ToolJson::openAiFunction).collect(joining("\n"));
     return ChatMlTools.render(history, PREAMBLE.replace("%s", specs), false, tokenizer,
-        enableThinking,
+      enableThinking,
       tags);
   }
 

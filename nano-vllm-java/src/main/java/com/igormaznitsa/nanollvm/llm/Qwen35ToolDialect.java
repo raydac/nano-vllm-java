@@ -177,7 +177,7 @@ final class Qwen35ToolDialect implements ToolDialect {
       tools.stream().map(ToolJson::openAiFunction).reduce((left, right) -> left + "\n" + right)
         .orElse("");
     return ChatMlTools.render(history, PREAMBLE.replace("%s", specs), true, tokenizer,
-        enableThinking,
+      enableThinking,
       tags);
   }
 

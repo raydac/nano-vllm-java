@@ -349,4 +349,108 @@ public abstract class FloatKernels {
     final float[] src, final int srcOff, final float cap,
     final float[] dst, final int dstOff, final int n
   );
+
+  public void sigmoidMul(
+    final float[] values, final int valOff, final float[] gate, final int gateOff,
+    final float[] dst, final int dstOff, final int n
+  ) {
+    for (int i = 0; i < n; i++) {
+      float g = gate[gateOff + i];
+      dst[dstOff + i] = values[valOff + i] / (1.0f + (float) Math.exp(-g));
+    }
+  }
+
+  public void layerNormRow(
+    final float[] src, final int srcOff,
+    final float[] weight, final int wOff,
+    final float[] bias, final int bOff,
+    final float eps,
+    final float[] dst, final int dstOff,
+    final int n
+  ) {
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) {
+      sum += src[srcOff + i];
+    }
+    float mean = (float) (sum / n);
+    double var = 0.0;
+    for (int i = 0; i < n; i++) {
+      float d = src[srcOff + i] - mean;
+      var += (double) d * d;
+    }
+    float inv = (float) (1.0 / Math.sqrt(var / n + eps));
+    for (int i = 0; i < n; i++) {
+      dst[dstOff + i] = (src[srcOff + i] - mean) * inv * weight[wOff + i] + bias[bOff + i];
+    }
+  }
+
+  public void softmaxRow(
+    final float[] src, final int srcOff,
+    final float[] dst, final int dstOff,
+    final int n
+  ) {
+    float max = Float.NEGATIVE_INFINITY;
+    for (int i = 0; i < n; i++) {
+      float v = src[srcOff + i];
+      if (v > max) {
+        max = v;
+      }
+    }
+    if (max == Float.NEGATIVE_INFINITY) {
+      java.util.Arrays.fill(dst, dstOff, dstOff + n, 0f);
+      return;
+    }
+    float sum = 0f;
+    for (int i = 0; i < n; i++) {
+      float e = (float) Math.exp(src[srcOff + i] - max);
+      dst[dstOff + i] = e;
+      sum += e;
+    }
+    float inv = sum == 0f ? 0f : 1.0f / sum;
+    for (int i = 0; i < n; i++) {
+      dst[dstOff + i] *= inv;
+    }
+  }
+
+  public void ropePair(
+    final float[] in, final int inOff,
+    final float[] cosSin, final int cBase,
+    final float[] out, final int outOff,
+    final int pairs
+  ) {
+    for (int i = 0; i < pairs; i++) {
+      float x1 = in[inOff + i];
+      float x2 = in[inOff + pairs + i];
+      float cos = cosSin[cBase + i];
+      float sin = cosSin[cBase + pairs + i];
+      out[outOff + i] = x1 * cos - x2 * sin;
+      out[outOff + pairs + i] = x2 * cos + x1 * sin;
+    }
+  }
+
+  public void scaleAndAxpy(
+    final float[] state, final int stateOff,
+    final float decayScale, final float keyVal,
+    final float[] predicted, final int predOff,
+    final int n
+  ) {
+    for (int i = 0; i < n; i++) {
+      float decayed = state[stateOff + i] * decayScale;
+      state[stateOff + i] = decayed;
+      predicted[predOff + i] += decayed * keyVal;
+    }
+  }
+
+  public void rank1UpdateAndReadout(
+    final float[] state, final int stateOff,
+    final float keyVal, final float[] delta, final int deltaOff,
+    final float queryVal, final float[] out, final int outOff,
+    final int n
+  ) {
+    for (int i = 0; i < n; i++) {
+      float updated = state[stateOff + i] + keyVal * delta[deltaOff + i];
+      state[stateOff + i] = updated;
+      out[outOff + i] += updated * queryVal;
+    }
+  }
 }

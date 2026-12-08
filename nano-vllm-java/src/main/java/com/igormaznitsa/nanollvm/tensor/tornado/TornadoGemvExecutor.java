@@ -33,8 +33,6 @@ final class TornadoGemvExecutor {
   private static final int MAX_CACHED_PLANS = 256;
 
   private static final Map<TileKey, StreamedTile> STREAMED_TILES = new LinkedHashMap<>();
-
-  private static int residentRows = -1;
   private static final String GRAPH_NAME = "nanollvm-gemv";
   private static final String TASK_NAME = "gemv";
   private static final String SCHEDULER_KEY = GRAPH_NAME + "." + TASK_NAME;
@@ -49,6 +47,7 @@ final class TornadoGemvExecutor {
         return true;
       }
     };
+  private static int residentRows = -1;
 
   private TornadoGemvExecutor() {
   }

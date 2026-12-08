@@ -126,6 +126,18 @@ public final class Attention {
   }
 
   /**
+   * Flattens a paged block table of length {@code kLen} into arena slot indices
+   * ({@code blockId * blockSize + offset}).
+   */
+  private static int[] pagedSlots(final int[] table, final int kLen, final int blockSize) {
+    int[] slots = EmptyArrays.ints(kLen);
+    for (int t = 0; t < kLen; t++) {
+      slots[t] = table[t / blockSize] * blockSize + (t % blockSize);
+    }
+    return slots;
+  }
+
+  /**
    * Arena layer this attention reads, and writes when it stores new keys.
    */
   public int getKvLayerIndex() {
@@ -145,18 +157,6 @@ public final class Attention {
 
   public boolean isWriteKv() {
     return this.writeKv;
-  }
-
-  /**
-   * Flattens a paged block table of length {@code kLen} into arena slot indices
-   * ({@code blockId * blockSize + offset}).
-   */
-  private static int[] pagedSlots(final int[] table, final int kLen, final int blockSize) {
-    int[] slots = EmptyArrays.ints(kLen);
-    for (int t = 0; t < kLen; t++) {
-      slots[t] = table[t / blockSize] * blockSize + (t % blockSize);
-    }
-    return slots;
   }
 
   private int[] slotsFor(
@@ -194,8 +194,8 @@ public final class Attention {
     Tensor kCache = arena.getKeyCache(this.kvLayerIndex);
     Tensor vCache = arena.getValueCache(this.kvLayerIndex);
     int[] slots = ctx.slotMapping();
-    if (this.writeKv && kCache.numel() > 1 && vCache.numel() > 1 && slots != null
-      && slots.length == k.size(0)) {
+    if (this.writeKv && k != null && v != null && kCache.numel() > 1 && vCache.numel() > 1
+      && slots != null && slots.length == k.size(0)) {
       this.storeKvCache(k, v, slots, kCache, vCache);
     }
     if (!this.writeKv) {
@@ -286,7 +286,7 @@ public final class Attention {
     int[] cuQ = ctx.cuSeqlensQ();
     int[] cuK = ctx.cuSeqlensK();
     int batch = cuQ.length - 1;
-    Tensor out = Tensor.zeros(q.size(0), this.numHeads, this.headDim);
+    Tensor out = Tensor.uninitialized(q.size(0), this.numHeads, this.headDim);
     for (int b = 0; b < batch; b++) {
       int qStart = cuQ[b];
       int qEnd = cuQ[b + 1];
@@ -306,7 +306,7 @@ public final class Attention {
     int[] cuK = ctx.cuSeqlensK();
     int batch = cuQ.length - 1;
     int[][] blockTables = ctx.blockTables();
-    Tensor out = Tensor.zeros(q.size(0), this.numHeads, this.headDim);
+    Tensor out = Tensor.uninitialized(q.size(0), this.numHeads, this.headDim);
     int blockSize = kCache.size(1);
 
     for (int b = 0; b < batch; b++) {
@@ -328,7 +328,7 @@ public final class Attention {
     int[] contextLens = ctx.contextLens();
     int[][] blockTables = ctx.blockTables();
     int blockSize = kCache.size(1);
-    Tensor out = Tensor.zeros(bs, this.numHeads, this.headDim);
+    Tensor out = Tensor.uninitialized(bs, this.numHeads, this.headDim);
 
     for (int b = 0; b < bs; b++) {
       int kLen = contextLens[b];
@@ -361,8 +361,20 @@ public final class Attention {
     )) {
       return;
     }
-    int work = qLen * this.numHeads;
     MatmulRuntime runtime = ctx.matmul() == null ? MatmulRuntime.sequential() : ctx.matmul();
+    if (qLen == 1 && this.repeats > 1 && kLen >= KEY_TILE) {
+      if (this.numKvHeads == 1 || this.numHeads * kLen < 512) {
+        this.attendDecodeGrouped(0, this.numKvHeads, q, k, v, out, qStart, kIndexBase, kLen,
+          causal, kvSlots);
+        return;
+      }
+      runtime.parallelRanges(
+        this.numKvHeads,
+        (kvh0, kvh1) -> this.attendDecodeGrouped(
+          kvh0, kvh1, q, k, v, out, qStart, kIndexBase, kLen, causal, kvSlots));
+      return;
+    }
+    int work = qLen * this.numHeads;
     int cost = work * Math.max(kLen, 1);
     if (cost < 256) {
       this.attendJobs(0, work, q, k, v, out, qStart, qLen, kIndexBase, kLen, causal, kvSlots);
@@ -372,6 +384,106 @@ public final class Attention {
       work,
       (start, end) -> this.attendJobs(
         start, end, q, k, v, out, qStart, qLen, kIndexBase, kLen, causal, kvSlots));
+  }
+
+  private void attendDecodeGrouped(
+    final int kvhStart,
+    final int kvhEnd,
+    final Tensor q,
+    final Tensor k,
+    final Tensor v,
+    final Tensor out,
+    final int qPos,
+    final int kIndexBase,
+    final int kLen,
+    final boolean causal,
+    final int[] kvSlots
+  ) {
+    int group = this.repeats;
+    int dim = this.headDim;
+    int causalEnd = kLen;
+    int causalStart = this.slidingWindow > 0 ? Math.max(0, kLen - this.slidingWindow) : 0;
+    float[] qData = q.data();
+    float[] kData = k.data();
+    float[] vData = v.data();
+    float[] oData = out.data();
+    int qOff = q.offset();
+    int kOff = k.offset();
+    int vOff = v.offset();
+    int oOff = out.offset();
+    int kvStride = this.numKvHeads * dim;
+
+    float[] acc = new float[group * dim];
+    float[] tileScores = new float[group * KEY_TILE];
+    float[] m = new float[group];
+    float[] l = new float[group];
+    int[] tileBases = new int[KEY_TILE];
+
+    for (int kvh = kvhStart; kvh < kvhEnd; kvh++) {
+      int hBase = kvh * group;
+      Arrays.fill(acc, 0f);
+      Arrays.fill(m, Float.NEGATIVE_INFINITY);
+      Arrays.fill(l, 0f);
+      int kvHeadOff = kvh * dim;
+
+      for (int k0 = causalStart; k0 < causalEnd; k0 += KEY_TILE) {
+        int k1 = Math.min(causalEnd, k0 + KEY_TILE);
+        int tileLen = k1 - k0;
+        for (int ti = 0; ti < tileLen; ti++) {
+          int token = kvSlots != null ? kvSlots[k0 + ti] : kIndexBase + k0 + ti;
+          tileBases[ti] = token * kvStride + kvHeadOff;
+        }
+        for (int ti = 0; ti < tileLen; ti++) {
+          int kBase = kOff + tileBases[ti];
+          for (int g = 0; g < group; g++) {
+            int qBase = qOff + (qPos * this.numHeads + hBase + g) * dim;
+            tileScores[g * KEY_TILE + ti] = VectorMath.dot(qData, qBase, kData, kBase, dim)
+              * this.scale;
+          }
+        }
+        for (int g = 0; g < group; g++) {
+          int sRow = g * KEY_TILE;
+          float tileMax = Float.NEGATIVE_INFINITY;
+          for (int ti = 0; ti < tileLen; ti++) {
+            float sc = tileScores[sRow + ti];
+            if (sc > tileMax) {
+              tileMax = sc;
+            }
+          }
+          if (tileMax == Float.NEGATIVE_INFINITY) {
+            continue;
+          }
+          float prevM = m[g];
+          float mNew = Math.max(prevM, tileMax);
+          float lNew = l[g];
+          int accBase = g * dim;
+          if (prevM != Float.NEGATIVE_INFINITY && mNew > prevM) {
+            float alpha = (float) Math.exp(prevM - mNew);
+            lNew *= alpha;
+            VectorMath.scale(acc, accBase, alpha, acc, accBase, dim);
+          }
+          for (int ti = 0; ti < tileLen; ti++) {
+            float w = (float) Math.exp(tileScores[sRow + ti] - mNew);
+            tileScores[sRow + ti] = w;
+            lNew += w;
+          }
+          m[g] = mNew;
+          l[g] = lNew;
+        }
+        for (int ti = 0; ti < tileLen; ti++) {
+          int vBase = vOff + tileBases[ti];
+          for (int g = 0; g < group; g++) {
+            VectorMath.axpy(acc, g * dim, tileScores[g * KEY_TILE + ti], vData, vBase, dim);
+          }
+        }
+      }
+
+      for (int g = 0; g < group; g++) {
+        float inv = l[g] == 0f ? 0f : 1f / l[g];
+        int oBase = oOff + (qPos * this.numHeads + hBase + g) * dim;
+        VectorMath.scale(acc, g * dim, inv, oData, oBase, dim);
+      }
+    }
   }
 
   private void attendJobs(
@@ -390,10 +502,16 @@ public final class Attention {
   ) {
     float[] acc = new float[this.headDim];
     float[] tileScores = new float[KEY_TILE];
+    int[] tileBases = new int[KEY_TILE];
     float[] qData = q.data();
     float[] kData = k.data();
     float[] vData = v.data();
     float[] oData = out.data();
+    int qOff = q.offset();
+    int kOff = k.offset();
+    int vOff = v.offset();
+    int oOff = out.offset();
+    int kvStride = this.numKvHeads * this.headDim;
 
     for (int job = jobStart; job < jobEnd; job++) {
       int h = job / qLen;
@@ -406,8 +524,9 @@ public final class Attention {
         causalStart = Math.max(0, absQ - this.slidingWindow + 1);
       }
       int kvh = h / this.repeats;
-      int qBase = q.offset() + (qPos * this.numHeads + h) * this.headDim;
-      int oBase = (qPos * this.numHeads + h) * this.headDim;
+      int kvHeadOff = kvh * this.headDim;
+      int qBase = qOff + (qPos * this.numHeads + h) * this.headDim;
+      int oBase = oOff + (qPos * this.numHeads + h) * this.headDim;
 
       Arrays.fill(acc, 0f);
       float m = Float.NEGATIVE_INFINITY;
@@ -415,25 +534,33 @@ public final class Attention {
 
       for (int k0 = causalStart; k0 < causalEnd; k0 += KEY_TILE) {
         int k1 = Math.min(causalEnd, k0 + KEY_TILE);
+        int tileLen = k1 - k0;
         float tileMax = Float.NEGATIVE_INFINITY;
-        for (int kj = k0; kj < k1; kj++) {
-          float score = VectorMath.dot(
-            qData, qBase, kData, this.kvHeadBase(k, kIndexBase, kj, kvh, kvSlots), this.headDim)
+        for (int ti = 0; ti < tileLen; ti++) {
+          int token = kvSlots != null ? kvSlots[k0 + ti] : kIndexBase + k0 + ti;
+          int relBase = token * kvStride + kvHeadOff;
+          tileBases[ti] = relBase;
+          float score = VectorMath.dot(qData, qBase, kData, kOff + relBase, this.headDim)
             * this.scale;
-          tileScores[kj - k0] = score;
+          tileScores[ti] = score;
           if (score > tileMax) {
             tileMax = score;
           }
         }
+        if (tileMax == Float.NEGATIVE_INFINITY) {
+          continue;
+        }
         float mNew = Math.max(m, tileMax);
-        float alpha = m == Float.NEGATIVE_INFINITY ? 0f : (float) Math.exp(m - mNew);
-        float lNew = l * alpha;
-        VectorMath.scale(acc, 0, alpha, acc, 0, this.headDim);
-        for (int kj = k0; kj < k1; kj++) {
-          float w = (float) Math.exp(tileScores[kj - k0] - mNew);
+        float lNew = l;
+        if (m != Float.NEGATIVE_INFINITY && mNew > m) {
+          float alpha = (float) Math.exp(m - mNew);
+          lNew *= alpha;
+          VectorMath.scale(acc, 0, alpha, acc, 0, this.headDim);
+        }
+        for (int ti = 0; ti < tileLen; ti++) {
+          float w = (float) Math.exp(tileScores[ti] - mNew);
           lNew += w;
-          VectorMath.axpy(
-            acc, 0, w, vData, this.kvHeadBase(v, kIndexBase, kj, kvh, kvSlots), this.headDim);
+          VectorMath.axpy(acc, 0, w, vData, vOff + tileBases[ti], this.headDim);
         }
         m = mNew;
         l = lNew;
@@ -442,19 +569,5 @@ public final class Attention {
       float inv = l == 0f ? 0f : 1f / l;
       VectorMath.scale(acc, 0, inv, oData, oBase, this.headDim);
     }
-  }
-
-  /**
-   * Byte offset of KV-head {@code kvh} for key index {@code kj} in {@code cache}.
-   */
-  private int kvHeadBase(
-    final Tensor cache,
-    final int kIndexBase,
-    final int kj,
-    final int kvh,
-    final int[] kvSlots
-  ) {
-    int token = kvSlots != null ? kvSlots[kj] : kIndexBase + kj;
-    return cache.offset() + (token * this.numKvHeads + kvh) * this.headDim;
   }
 }

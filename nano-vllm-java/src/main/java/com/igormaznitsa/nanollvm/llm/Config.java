@@ -486,49 +486,49 @@ public final class Config {
    * fields from JSON keys ({@code hidden_size}, {@code num_attention_heads}, …). Missing keys use
    * the defaults noted below. Maps and lists are unmodifiable copies. Immutable; safe to share.
    *
-   * @param vocabSize             {@code vocab_size}; tokenizer / LM-head width
-   * @param hiddenSize            {@code hidden_size}; residual-stream width
-   * @param intermediateSize      {@code intermediate_size}; MLP expand width
-   * @param numHiddenLayers       {@code num_hidden_layers}; stacked blocks
-   * @param numAttentionHeads     {@code num_attention_heads} (or {@code num_heads})
-   * @param numKeyValueHeads      {@code num_key_value_heads}; GQA groups (defaults to query heads)
-   * @param headDim               {@code head_dim}, or {@code hidden_size / num_attention_heads}
-   * @param maxPositionEmbeddings {@code max_position_embeddings}; context-length ceiling
-   *                              (default {@code 32768} when absent)
-   * @param rmsNormEps            {@code rms_norm_eps} or {@code norm_eps} (default {@code 1e-6})
-   * @param hiddenAct             {@code hidden_act} (default {@code silu}); see
-   *                              {@link #effectiveActivation()}
-   * @param tieWordEmbeddings     {@code tie_word_embeddings}; input embed and LM head share a matrix
-   * @param attentionBias         {@code attention_bias}
-   * @param ropeTheta             {@code rope_theta} / {@code rope_parameters.rope_theta}
-   *                              (default {@code 1e6})
-   * @param ropeScaling           {@code rope_scaling} object; empty map when absent
-   * @param torchDtype            {@code torch_dtype} (default {@code float16}); informational
-   * @param modelType             {@code model_type} architecture id ({@code qwen3}, {@code llama}, …)
-   * @param architectures         {@code architectures} class names; empty list when absent
-   * @param hiddenActivation      {@code hidden_activation} when present; wins over {@code hiddenAct}
-   * @param slidingWindow         {@code sliding_window}; {@code 0} means no window
-   * @param layerTypes            {@code layer_types} (Gemma / LFM2 hybrid); empty when absent
-   * @param ropeLocalBaseFreq     {@code rope_local_base_freq} (default {@code 10_000})
-   * @param queryPreAttnScalar    {@code query_pre_attn_scalar}; {@code 0} → use {@code headDim}
-   *                              in {@link #attentionScale()}
-   * @param convLCache            {@code conv_L_cache} (LFM2 short-conv state length)
-   * @param visionConfigPresent   {@code true} when vision/image/video keys exist (unsupported VLMs
-   *                              except Gemma 4 text load, which skips those towers)
-   * @param imageConfigPresent    {@code true} when {@code vision_config} or {@code image_token_id}
-   *                              is present
-   * @param audioConfigPresent    {@code true} when {@code audio_config} or {@code audio_token_id}
-   *                              is present
-   * @param videoConfigPresent    {@code true} when {@code video_config} or {@code video_token_id}
-   *                              is present
-   * @param nestedTextConfig      {@code true} when {@code text_config} is a nested object
-   * @param gemma4                Gemma 4 text extras; {@code null} for other families
-   * @param whisper               Whisper encoder/decoder extras; {@code null} for other families
-   * @param piper                 Piper VITS extras; {@code null} for other families
-   * @param qwen35                Qwen3.5 linear-attention extras; {@code null} for other families
-   * @param tinyVoca              tiny-voca text-to-speech extras; {@code null} for other families
+   * @param vocabSize              {@code vocab_size}; tokenizer / LM-head width
+   * @param hiddenSize             {@code hidden_size}; residual-stream width
+   * @param intermediateSize       {@code intermediate_size}; MLP expand width
+   * @param numHiddenLayers        {@code num_hidden_layers}; stacked blocks
+   * @param numAttentionHeads      {@code num_attention_heads} (or {@code num_heads})
+   * @param numKeyValueHeads       {@code num_key_value_heads}; GQA groups (defaults to query heads)
+   * @param headDim                {@code head_dim}, or {@code hidden_size / num_attention_heads}
+   * @param maxPositionEmbeddings  {@code max_position_embeddings}; context-length ceiling
+   *                               (default {@code 32768} when absent)
+   * @param rmsNormEps             {@code rms_norm_eps} or {@code norm_eps} (default {@code 1e-6})
+   * @param hiddenAct              {@code hidden_act} (default {@code silu}); see
+   *                               {@link #effectiveActivation()}
+   * @param tieWordEmbeddings      {@code tie_word_embeddings}; input embed and LM head share a matrix
+   * @param attentionBias          {@code attention_bias}
+   * @param ropeTheta              {@code rope_theta} / {@code rope_parameters.rope_theta}
+   *                               (default {@code 1e6})
+   * @param ropeScaling            {@code rope_scaling} object; empty map when absent
+   * @param torchDtype             {@code torch_dtype} (default {@code float16}); informational
+   * @param modelType              {@code model_type} architecture id ({@code qwen3}, {@code llama}, …)
+   * @param architectures          {@code architectures} class names; empty list when absent
+   * @param hiddenActivation       {@code hidden_activation} when present; wins over {@code hiddenAct}
+   * @param slidingWindow          {@code sliding_window}; {@code 0} means no window
+   * @param layerTypes             {@code layer_types} (Gemma / LFM2 hybrid); empty when absent
+   * @param ropeLocalBaseFreq      {@code rope_local_base_freq} (default {@code 10_000})
+   * @param queryPreAttnScalar     {@code query_pre_attn_scalar}; {@code 0} → use {@code headDim}
+   *                               in {@link #attentionScale()}
+   * @param convLCache             {@code conv_L_cache} (LFM2 short-conv state length)
+   * @param visionConfigPresent    {@code true} when vision/image/video keys exist (unsupported VLMs
+   *                               except Gemma 4 text load, which skips those towers)
+   * @param imageConfigPresent     {@code true} when {@code vision_config} or {@code image_token_id}
+   *                               is present
+   * @param audioConfigPresent     {@code true} when {@code audio_config} or {@code audio_token_id}
+   *                               is present
+   * @param videoConfigPresent     {@code true} when {@code video_config} or {@code video_token_id}
+   *                               is present
+   * @param nestedTextConfig       {@code true} when {@code text_config} is a nested object
+   * @param gemma4                 Gemma 4 text extras; {@code null} for other families
+   * @param whisper                Whisper encoder/decoder extras; {@code null} for other families
+   * @param piper                  Piper VITS extras; {@code null} for other families
+   * @param qwen35                 Qwen3.5 linear-attention extras; {@code null} for other families
+   * @param tinyVoca               tiny-voca text-to-speech extras; {@code null} for other families
    * @param bidirectionalAttention {@code use_bidirectional_attention}; Gemma 3 text embeddings
-   *                              attend both ways. Causal checkpoints leave this {@code false}
+   *                               attend both ways. Causal checkpoints leave this {@code false}
    */
   public record HfConfig(
     int vocabSize,
@@ -751,9 +751,9 @@ public final class Config {
         isGemma4Family(modelType) ? parseGemma4Text(m, rope.partialRotaryFactor()) : null,
         whisper,
         piper,
-          qwen35,
+        qwen35,
         null,
-          Json.asBoolean(m.get("use_bidirectional_attention"), false)
+        Json.asBoolean(m.get("use_bidirectional_attention"), false)
       );
     }
 
@@ -894,9 +894,9 @@ public final class Config {
         null,
         null,
         spec,
-          null,
         null,
-          false);
+        null,
+        false);
     }
 
     /**
@@ -947,8 +947,8 @@ public final class Config {
         null,
         null,
         null,
-          null,
-          false);
+        null,
+        false);
     }
 
     /**
@@ -995,8 +995,8 @@ public final class Config {
         null,
         null,
         null,
-          null,
-          false);
+        null,
+        false);
     }
 
     /**

@@ -3,11 +3,6 @@ package com.igormaznitsa.nanollvm.tensor;
 import static java.util.Objects.requireNonNull;
 
 import com.igormaznitsa.nanollvm.models.internal.PackedWeight;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Set;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -37,7 +32,7 @@ public final class MatmulRuntime implements AutoCloseable {
   private static final FloatKernels KERNELS = FloatKernels.get();
   private static final MatmulRuntime SEQUENTIAL = new MatmulRuntime(1, null, false, false, false);
   private static final AtomicReference<SharedPool> SHARED = new AtomicReference<>();
-  private static final Set<Thread> POOL_WORKERS = ConcurrentHashMap.newKeySet();
+  private static final ThreadLocal<Boolean> IN_POOL_WORKER = new ThreadLocal<>();
   private final AtomicBoolean checkoutReleased = new AtomicBoolean();
   private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -182,8 +177,7 @@ public final class MatmulRuntime implements AutoCloseable {
   }
 
   private boolean parallelEnabled() {
-    return this.pool != null && this.cpuThreads > 1 &&
-      !POOL_WORKERS.contains(Thread.currentThread());
+    return this.pool != null && this.cpuThreads > 1 && IN_POOL_WORKER.get() == null;
   }
 
   /**
@@ -212,19 +206,71 @@ public final class MatmulRuntime implements AutoCloseable {
     }
 
     int chunk = (work + workers - 1) / workers;
-    List<Callable<Void>> tasks = new ArrayList<>(workers);
-    for (int worker = 0; worker < workers; worker++) {
-      int start = worker * chunk;
-      int end = Math.min(work, start + chunk);
-      if (start >= end) {
-        break;
-      }
-      tasks.add(() -> {
-        task.run(start, end);
-        return null;
-      });
+    this.runParallelChunks(work, chunk, workers, task);
+  }
+
+  private void runParallelChunks(
+    final int total,
+    final int chunk,
+    final int maxWorkers,
+    final RangeTask task
+  ) {
+    int actualWorkers = Math.min(maxWorkers, (total + chunk - 1) / chunk);
+    if (actualWorkers <= 1) {
+      task.run(0, total);
+      return;
     }
-    this.awaitAll(tasks);
+    Future<?>[] futures = new Future<?>[actualWorkers - 1];
+    int submitted = 0;
+    try {
+      for (int worker = 1; worker < actualWorkers; worker++) {
+        int start = worker * chunk;
+        int end = Math.min(total, start + chunk);
+        futures[submitted++] = this.pool.submit(() -> {
+          IN_POOL_WORKER.set(Boolean.TRUE);
+          try {
+            task.run(start, end);
+          } finally {
+            IN_POOL_WORKER.remove();
+          }
+        });
+      }
+      int firstEnd = Math.min(total, chunk);
+      IN_POOL_WORKER.set(Boolean.TRUE);
+      try {
+        task.run(0, firstEnd);
+      } finally {
+        IN_POOL_WORKER.remove();
+      }
+      for (int i = 0; i < submitted; i++) {
+        futures[i].get();
+      }
+    } catch (InterruptedException e) {
+      this.cancelAll(futures, submitted);
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("CPU matmul interrupted", e);
+    } catch (ExecutionException e) {
+      this.cancelAll(futures, submitted);
+      Throwable cause = e.getCause();
+      if (cause instanceof RuntimeException runtime) {
+        throw runtime;
+      }
+      if (cause instanceof Error error) {
+        throw error;
+      }
+      throw new IllegalStateException("CPU matmul failed", cause);
+    } catch (RuntimeException | Error e) {
+      this.cancelAll(futures, submitted);
+      throw e;
+    }
+  }
+
+  private void cancelAll(final Future<?>[] futures, final int count) {
+    for (int i = 0; i < count; i++) {
+      if (futures[i] != null) {
+        futures[i].cancel(true);
+      }
+    }
   }
 
   /**
@@ -307,19 +353,8 @@ public final class MatmulRuntime implements AutoCloseable {
     }
 
     int chunk = (out + workers - 1) / workers;
-    List<Callable<Void>> tasks = new ArrayList<>(workers);
-    for (int worker = 0; worker < workers; worker++) {
-      int out0 = worker * chunk;
-      int out1 = Math.min(out, out0 + chunk);
-      if (out0 >= out1) {
-        break;
-      }
-      tasks.add(() -> {
-        this.decode1Range(x, xOffset, w, wOffset, bias, y, yOffset, in, out0, out1);
-        return null;
-      });
-    }
-    this.awaitAll(tasks);
+    this.runParallelChunks(out, chunk, workers,
+      (out0, out1) -> this.decode1Range(x, xOffset, w, wOffset, bias, y, yOffset, in, out0, out1));
   }
 
   /**
@@ -346,19 +381,58 @@ public final class MatmulRuntime implements AutoCloseable {
     }
 
     int chunk = (out + workers - 1) / workers;
-    List<Callable<Void>> tasks = new ArrayList<>(workers);
-    for (int worker = 0; worker < workers; worker++) {
-      int out0 = worker * chunk;
-      int out1 = Math.min(out, out0 + chunk);
-      if (out0 >= out1) {
-        break;
-      }
-      tasks.add(() -> {
-        this.packedLinearRange(x, xOffset, dequant, bias, y, yOffset, rows, in, out, out0, out1);
-        return null;
-      });
+    this.runParallelChunks(out, chunk, workers,
+      (out0, out1) -> this.packedLinearRange(
+        x, xOffset, dequant, bias, y, yOffset, rows, in, out, out0, out1));
+  }
+
+  public void linearPackedDot(
+    final float[] x, final int xOffset,
+    final PackedRowDot rowDot,
+    final float[] bias,
+    final float[] y, final int yOffset,
+    final int rows, final int in, final int out
+  ) {
+    this.requireOpen();
+    requireNonNull(rowDot, "rowDot");
+    if (!this.parallelEnabled() || out < MIN_PARALLEL_OUT) {
+      this.packedDotRange(x, xOffset, rowDot, bias, y, yOffset, rows, in, out, 0, out);
+      return;
     }
-    this.awaitAll(tasks);
+
+    int workers = Math.min(this.cpuThreads, (out + TILE_N - 1) / TILE_N);
+    if (workers <= 1) {
+      this.packedDotRange(x, xOffset, rowDot, bias, y, yOffset, rows, in, out, 0, out);
+      return;
+    }
+
+    int chunk = (out + workers - 1) / workers;
+    this.runParallelChunks(out, chunk, workers,
+      (out0, out1) -> this.packedDotRange(
+        x, xOffset, rowDot, bias, y, yOffset, rows, in, out, out0, out1));
+  }
+
+  private void packedDotRange(
+    final float[] x, final int xOffset,
+    final PackedRowDot rowDot,
+    final float[] bias,
+    final float[] y, final int yOffset,
+    final int rows, final int in, final int out,
+    final int out0, final int out1
+  ) {
+    if (rows == 1) {
+      for (int o = out0; o < out1; o++) {
+        float b = bias != null ? bias[o] : 0f;
+        y[yOffset + o] = b + rowDot.dotRow(o, x, xOffset);
+      }
+      return;
+    }
+    for (int o = out0; o < out1; o++) {
+      float b = bias != null ? bias[o] : 0f;
+      for (int r = 0; r < rows; r++) {
+        y[yOffset + r * out + o] = b + rowDot.dotRow(o, x, xOffset + r * in);
+      }
+    }
   }
 
   /**
@@ -375,39 +449,6 @@ public final class MatmulRuntime implements AutoCloseable {
     this.linearPackedRows(x, xOffset, weight::dequantizeRow, bias, y, yOffset, rows, in, out);
   }
 
-  private void awaitAll(final List<Callable<Void>> tasks) {
-    List<Callable<Void>> wrapped = new ArrayList<>(tasks.size());
-    for (Callable<Void> task : tasks) {
-      wrapped.add(() -> {
-        Thread worker = Thread.currentThread();
-        POOL_WORKERS.add(worker);
-        try {
-          return task.call();
-        } finally {
-          POOL_WORKERS.remove(worker);
-        }
-      });
-    }
-    try {
-      List<Future<Void>> futures = this.pool.invokeAll(wrapped);
-      for (Future<Void> future : futures) {
-        future.get();
-      }
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new IllegalStateException("CPU matmul interrupted", e);
-    } catch (ExecutionException e) {
-      Throwable cause = e.getCause();
-      if (cause instanceof RuntimeException runtime) {
-        throw runtime;
-      }
-      if (cause instanceof Error error) {
-        throw error;
-      }
-      throw new IllegalStateException("CPU matmul failed", cause);
-    }
-  }
-
   private void parallelOutputRanges(
     final float[] x, final int xOffset,
     final float[] w, final int wOffset,
@@ -422,19 +463,9 @@ public final class MatmulRuntime implements AutoCloseable {
     }
 
     int chunk = (out + workers - 1) / workers;
-    List<Callable<Void>> tasks = new ArrayList<>(workers);
-    for (int worker = 0; worker < workers; worker++) {
-      int out0 = worker * chunk;
-      int out1 = Math.min(out, out0 + chunk);
-      if (out0 >= out1) {
-        break;
-      }
-      tasks.add(() -> {
-        this.linearRange(x, xOffset, w, wOffset, bias, y, yOffset, rows, in, out, out0, out1);
-        return null;
-      });
-    }
-    this.awaitAll(tasks);
+    this.runParallelChunks(out, chunk, workers,
+      (out0, out1) -> this.linearRange(
+        x, xOffset, w, wOffset, bias, y, yOffset, rows, in, out, out0, out1));
   }
 
   private void parallelInputRows(
@@ -451,24 +482,13 @@ public final class MatmulRuntime implements AutoCloseable {
     }
 
     int chunk = (rows + workers - 1) / workers;
-    List<Callable<Void>> tasks = new ArrayList<>(workers);
-    for (int worker = 0; worker < workers; worker++) {
-      int row0 = worker * chunk;
-      int row1 = Math.min(rows, row0 + chunk);
-      if (row0 >= row1) {
-        break;
-      }
-      tasks.add(() -> {
-        this.linearRange(
-          x, xOffset + row0 * in,
-          w, wOffset,
-          bias,
-          y, yOffset + row0 * out,
-          row1 - row0, in, out, 0, out);
-        return null;
-      });
-    }
-    this.awaitAll(tasks);
+    this.runParallelChunks(rows, chunk, workers,
+      (row0, row1) -> this.linearRange(
+        x, xOffset + row0 * in,
+        w, wOffset,
+        bias,
+        y, yOffset + row0 * out,
+        row1 - row0, in, out, 0, out));
   }
 
   private void linearRange(
@@ -508,13 +528,49 @@ public final class MatmulRuntime implements AutoCloseable {
     final int rows, final int in, final int out,
     final int out0, final int out1
   ) {
+    if (rows >= 4) {
+      this.packedPrefillPanelRange(x, xOffset, dequant, bias, y, yOffset, rows, in, out, out0,
+        out1);
+      return;
+    }
     float[] row = new float[in];
     for (int o = out0; o < out1; o++) {
       dequant.dequantizeRow(o, row);
       float b = bias != null ? bias[o] : 0f;
-      for (int r = 0; r < rows; r++) {
-        y[yOffset + r * out + o] = b + KERNELS.dot(x, xOffset + r * in, row, 0, in);
+      if (rows == 1) {
+        y[yOffset + o] = b + KERNELS.dot(x, xOffset, row, 0, in);
+      } else {
+        for (int r = 0; r < rows; r++) {
+          y[yOffset + r * out + o] = b + KERNELS.dot(x, xOffset + r * in, row, 0, in);
+        }
       }
+    }
+  }
+
+  private void packedPrefillPanelRange(
+    final float[] x, final int xOffset,
+    final PackedRowDequant dequant,
+    final float[] bias,
+    final float[] y, final int yOffset,
+    final int rows, final int in, final int out,
+    final int out0, final int out1
+  ) {
+    final int panelRows = 8;
+    float[] panel = new float[panelRows * in];
+    float[] row = new float[in];
+    float[] panelBias = bias == null ? null : new float[panelRows];
+    int o = out0;
+    while (o < out1) {
+      int count = Math.min(panelRows, out1 - o);
+      for (int p = 0; p < count; p++) {
+        dequant.dequantizeRow(o + p, row);
+        System.arraycopy(row, 0, panel, p * in, in);
+        if (panelBias != null) {
+          panelBias[p] = bias[o + p];
+        }
+      }
+      KERNELS.gemvRows(x, xOffset, panel, 0, panelBias, y, yOffset + o, rows, in, out, 0, count);
+      o += count;
     }
   }
 
@@ -530,6 +586,11 @@ public final class MatmulRuntime implements AutoCloseable {
   @FunctionalInterface
   public interface PackedRowDequant {
     void dequantizeRow(int row, float[] dst);
+  }
+
+  @FunctionalInterface
+  public interface PackedRowDot {
+    float dotRow(int row, float[] x, int xOff);
   }
 
   private record SharedPool(ExecutorService executor, int checkouts) {

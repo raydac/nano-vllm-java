@@ -273,26 +273,19 @@ final class GgufIqDequant {
       float dl2 = d * (2 * ((sc >>> (shift + 3)) & 7) + 1);
       int qh0 = packed[qh] & 0xFF;
       int qh1 = packed[qh + 1] & 0xFF;
-      int[] idx = {
-        (packed[qs] & 0xFF) | ((qh0 << 8) & 0x700),
-        (packed[qs + 1] & 0xFF) | ((qh0 << 4) & 0x700),
-        (packed[qs + 2] & 0xFF) | ((qh1 << 8) & 0x700),
-        (packed[qs + 3] & 0xFF) | ((qh1 << 4) & 0x700)
-      };
-      float[] delta = {
-        (qh0 & 0x08) != 0 ? -IQ1S_DELTA : IQ1S_DELTA,
-        (qh0 & 0x80) != 0 ? -IQ1S_DELTA : IQ1S_DELTA,
-        (qh1 & 0x08) != 0 ? -IQ1S_DELTA : IQ1S_DELTA,
-        (qh1 & 0x80) != 0 ? -IQ1S_DELTA : IQ1S_DELTA
-      };
-      for (int l = 0; l < 2; l++) {
-        applyIq1Grid(iq1s_grid[idx[l]], dl1, delta[l], dst, y);
-        y += 8;
-      }
-      for (int l = 2; l < 4; l++) {
-        applyIq1Grid(iq1s_grid[idx[l]], dl2, delta[l], dst, y);
-        y += 8;
-      }
+      int idx0 = (packed[qs] & 0xFF) | ((qh0 << 8) & 0x700);
+      int idx1 = (packed[qs + 1] & 0xFF) | ((qh0 << 4) & 0x700);
+      int idx2 = (packed[qs + 2] & 0xFF) | ((qh1 << 8) & 0x700);
+      int idx3 = (packed[qs + 3] & 0xFF) | ((qh1 << 4) & 0x700);
+      float delta0 = (qh0 & 0x08) != 0 ? -IQ1S_DELTA : IQ1S_DELTA;
+      float delta1 = (qh0 & 0x80) != 0 ? -IQ1S_DELTA : IQ1S_DELTA;
+      float delta2 = (qh1 & 0x08) != 0 ? -IQ1S_DELTA : IQ1S_DELTA;
+      float delta3 = (qh1 & 0x80) != 0 ? -IQ1S_DELTA : IQ1S_DELTA;
+      applyIq1Grid(iq1s_grid[idx0], dl1, delta0, dst, y);
+      applyIq1Grid(iq1s_grid[idx1], dl1, delta1, dst, y + 8);
+      applyIq1Grid(iq1s_grid[idx2], dl2, delta2, dst, y + 16);
+      applyIq1Grid(iq1s_grid[idx3], dl2, delta3, dst, y + 24);
+      y += 32;
       qs += 4;
       qh += 2;
     }

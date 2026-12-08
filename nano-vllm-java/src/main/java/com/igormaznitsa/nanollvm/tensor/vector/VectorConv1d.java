@@ -33,7 +33,13 @@ public final class VectorConv1d {
     final int padding,
     final int dilation
   ) {
-    int[] index = stride == 1 ? null : new int[LANES];
+    int[] index = null;
+    if (stride != 1) {
+      index = new int[LANES];
+      for (int lane = 0; lane < LANES; lane++) {
+        index[lane] = lane * stride;
+      }
+    }
     for (int channel = channel0; channel < channel1; channel++) {
       float shift = bias == null ? 0f : bias[biasOffset + channel];
       int weightBase = weightOffset + channel * kernel;
@@ -81,9 +87,6 @@ public final class VectorConv1d {
         acc = sample.fma(FloatVector.broadcast(SPECIES, weights[weightBase + tap]), acc);
       }
     } else {
-      for (int lane = 0; lane < LANES; lane++) {
-        index[lane] = lane * stride;
-      }
       for (int tap = 0; tap < kernel; tap++) {
         FloatVector sample = FloatVector.fromArray(
           SPECIES, activations, activationBase + origin + tap * dilation, index, 0);

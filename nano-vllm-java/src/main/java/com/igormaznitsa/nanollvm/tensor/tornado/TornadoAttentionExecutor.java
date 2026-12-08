@@ -220,20 +220,10 @@ final class TornadoAttentionExecutor {
       final float[] value, final int valueOffset,
       final int keyIndexBase, final int keyLength, final int keyWidth
     ) {
-      this.cursor.replaced = false;
-      if (this.cursor.sameDense(key, keyOffset, value, valueOffset, keyIndexBase)) {
-        if (keyLength == this.cursor.packed) {
-          return;
-        }
-        if (keyLength > this.cursor.packed) {
-          this.copyDense(key, keyOffset, value, valueOffset, keyIndexBase, this.cursor.packed,
-            keyLength, keyWidth);
-          this.cursor.packed = keyLength;
-          return;
-        }
-      }
+      // Pooled ActivationWorkspace buffers reuse the same float[] across layers, so dense
+      // buffers cannot assume unchanged contents from reference identity alone.
       this.copyDense(key, keyOffset, value, valueOffset, keyIndexBase, 0, keyLength, keyWidth);
-      this.cursor.rememberDense(key, keyOffset, value, valueOffset, keyIndexBase, keyLength);
+      this.cursor.rememberDense(key, keyOffset, value, valueOffset, keyLength);
       this.cursor.replaced = true;
     }
 
@@ -244,16 +234,12 @@ final class TornadoAttentionExecutor {
     ) {
       this.cursor.replaced = false;
       if (this.cursor.samePaged(key, keyOffset, value, valueOffset)
+        && keyLength > this.cursor.packed
         && this.cursor.slotsExtend(keySlots)) {
-        if (keyLength == this.cursor.packed) {
-          return;
-        }
-        if (keyLength > this.cursor.packed) {
-          this.copySlots(key, keyOffset, value, valueOffset, keyWidth, keySlots, this.cursor.packed,
-            keyLength);
-          this.cursor.rememberPaged(key, keyOffset, value, valueOffset, keySlots, keyLength);
-          return;
-        }
+        this.copySlots(key, keyOffset, value, valueOffset, keyWidth, keySlots, this.cursor.packed,
+          keyLength);
+        this.cursor.rememberPaged(key, keyOffset, value, valueOffset, keySlots, keyLength);
+        return;
       }
       this.copySlots(key, keyOffset, value, valueOffset, keyWidth, keySlots, 0, keyLength);
       this.cursor.rememberPaged(key, keyOffset, value, valueOffset, keySlots, keyLength);
@@ -313,22 +299,12 @@ final class TornadoAttentionExecutor {
     private float[] value;
     private int keyOffset;
     private int valueOffset;
-    private int keyIndexBase;
     private int packed;
     private int[] slots;
     private boolean replaced;
 
     private boolean replaced() {
       return this.replaced;
-    }
-
-    private boolean sameDense(
-      final float[] key, final int keyOffset,
-      final float[] value, final int valueOffset, final int keyIndexBase
-    ) {
-      return this.slots == null && this.key == key && this.value == value
-        && this.keyOffset == keyOffset && this.valueOffset == valueOffset
-        && this.keyIndexBase == keyIndexBase;
     }
 
     private boolean samePaged(
@@ -354,13 +330,12 @@ final class TornadoAttentionExecutor {
     private void rememberDense(
       final float[] key, final int keyOffset,
       final float[] value, final int valueOffset,
-      final int keyIndexBase, final int keyLength
+      final int keyLength
     ) {
       this.key = key;
       this.value = value;
       this.keyOffset = keyOffset;
       this.valueOffset = valueOffset;
-      this.keyIndexBase = keyIndexBase;
       this.packed = keyLength;
       this.slots = null;
     }
@@ -374,7 +349,6 @@ final class TornadoAttentionExecutor {
       this.value = value;
       this.keyOffset = keyOffset;
       this.valueOffset = valueOffset;
-      this.keyIndexBase = 0;
       this.packed = keyLength;
       this.slots = Arrays.copyOf(keySlots, keyLength);
     }

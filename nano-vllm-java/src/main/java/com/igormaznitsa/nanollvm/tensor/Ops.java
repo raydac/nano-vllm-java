@@ -100,7 +100,7 @@ public final class Ops {
     if (x.numel() % in != 0) {
       throw new IllegalArgumentException("x last dim mismatch");
     }
-    Tensor y = Tensor.zeros(rows, out);
+    Tensor y = Tensor.uninitialized(rows, out);
     float[] biasData = null;
     if (bias != null) {
       biasData = bias.offset() == 0 ? bias.data() : bias.toFloatArray();
@@ -153,7 +153,7 @@ public final class Ops {
     if (x.numel() % in != 0) {
       throw new IllegalArgumentException("x last dim mismatch");
     }
-    Tensor y = Tensor.zeros(rows, out);
+    Tensor y = Tensor.uninitialized(rows, out);
     float[] biasData = null;
     if (bias != null) {
       biasData = bias.offset() == 0 ? bias.data() : bias.toFloatArray();
@@ -190,7 +190,7 @@ public final class Ops {
     }
     int dim = ws[1];
     int n = ids.numel();
-    Tensor out = Tensor.zeros(n, dim);
+    Tensor out = Tensor.uninitialized(n, dim);
     for (int i = 0; i < n; i++) {
       int id = Math.round(ids.get(i));
       if (id < 0 || id >= ws[0]) {
@@ -209,7 +209,7 @@ public final class Ops {
     requireNonNull(weight, "weight");
     EmbeddingKernel kernel = EmbeddingKernel.of(weight);
     int n = ids.numel();
-    Tensor out = Tensor.zeros(n, kernel.embeddingDim());
+    Tensor out = Tensor.uninitialized(n, kernel.embeddingDim());
     kernel.gather(ids.data(), ids.offset(), n, out.data(), 0);
     return out;
   }
@@ -231,8 +231,16 @@ public final class Ops {
    */
   public static Tensor siluAndMul(final Tensor gate, final Tensor up) {
     requireSameShape(gate, up, "gate", "up");
-    Tensor out = Tensor.zeros(gate.shape());
+    Tensor out = Tensor.uninitialized(gate.shape());
     VectorMath.siluMul(
+      gate.data(), gate.offset(), up.data(), up.offset(), out.data(), 0, gate.numel());
+    return out;
+  }
+
+  public static Tensor geluPytorchTanhAndMul(final Tensor gate, final Tensor up) {
+    requireSameShape(gate, up, "gate", "up");
+    Tensor out = Tensor.uninitialized(gate.shape());
+    VectorMath.geluTanhMul(
       gate.data(), gate.offset(), up.data(), up.offset(), out.data(), 0, gate.numel());
     return out;
   }
@@ -242,20 +250,20 @@ public final class Ops {
    */
   public static Tensor add(final Tensor a, final Tensor b) {
     requireSameShape(a, b, "a", "b");
-    Tensor out = Tensor.zeros(a.shape());
+    Tensor out = Tensor.uninitialized(a.shape());
     VectorMath.add(a.data(), a.offset(), b.data(), b.offset(), out.data(), 0, a.numel());
     return out;
   }
 
   public static Tensor mul(final Tensor a, final Tensor b) {
     requireSameShape(a, b, "a", "b");
-    Tensor out = Tensor.zeros(a.shape());
+    Tensor out = Tensor.uninitialized(a.shape());
     VectorMath.mul(a.data(), a.offset(), b.data(), b.offset(), out.data(), 0, a.numel());
     return out;
   }
 
   public static Tensor scale(final Tensor x, final float factor) {
-    Tensor out = Tensor.zeros(x.shape());
+    Tensor out = Tensor.uninitialized(x.shape());
     VectorMath.scale(x.data(), x.offset(), factor, out.data(), 0, x.numel());
     return out;
   }
@@ -264,7 +272,7 @@ public final class Ops {
     if (cap <= 0f) {
       return logits;
     }
-    Tensor out = Tensor.zeros(logits.shape());
+    Tensor out = Tensor.uninitialized(logits.shape());
     VectorMath.tanhSoftcap(logits.data(), logits.offset(), cap, out.data(), 0, logits.numel());
     return out;
   }
@@ -275,7 +283,7 @@ public final class Ops {
    * @since 1.1.0
    */
   public static Tensor gelu(final Tensor x) {
-    Tensor out = Tensor.zeros(x.shape());
+    Tensor out = Tensor.uninitialized(x.shape());
     VectorMath.geluTanh(x.data(), x.offset(), out.data(), 0, x.numel());
     return out;
   }
@@ -294,7 +302,7 @@ public final class Ops {
     int[] shape = x.rawShape();
     int last = shape[shape.length - 1];
     int rows = x.numel() / last;
-    Tensor out = Tensor.zeros(x.shape());
+    Tensor out = Tensor.uninitialized(x.shape());
     float[] xd = x.data();
     float[] wd = weight.data();
     float[] bd = bias.data();
@@ -303,22 +311,7 @@ public final class Ops {
     int wOff = weight.offset();
     int bOff = bias.offset();
     for (int r = 0; r < rows; r++) {
-      int xBase = xOff + r * last;
-      int oBase = r * last;
-      float sum = 0f;
-      for (int i = 0; i < last; i++) {
-        sum += xd[xBase + i];
-      }
-      float mean = sum / last;
-      float var = 0f;
-      for (int i = 0; i < last; i++) {
-        float d = xd[xBase + i] - mean;
-        var += d * d;
-      }
-      float inv = (float) (1.0 / Math.sqrt(var / last + eps));
-      for (int i = 0; i < last; i++) {
-        od[oBase + i] = (xd[xBase + i] - mean) * inv * wd[wOff + i] + bd[bOff + i];
-      }
+      VectorMath.layerNormRow(xd, xOff + r * last, wd, wOff, bd, bOff, eps, od, r * last, last);
     }
     return out;
   }
@@ -371,7 +364,7 @@ public final class Ops {
     }
     int half = last / 2;
     int rows = x.numel() / last;
-    Tensor out = Tensor.zeros(rows, half);
+    Tensor out = Tensor.uninitialized(rows, half);
     float[] xd = x.data();
     float[] od = out.data();
     int xOff = x.offset();
@@ -407,27 +400,12 @@ public final class Ops {
     int[] shape = logits.rawShape();
     int last = shape[shape.length - 1];
     int rows = logits.numel() / last;
-    Tensor out = Tensor.zeros(logits.shape());
+    Tensor out = Tensor.uninitialized(logits.shape());
     float[] ld = logits.data();
     float[] od = out.data();
     int lOff = logits.offset();
     for (int r = 0; r < rows; r++) {
-      int base = lOff + r * last;
-      int outBase = r * last;
-      float max = Float.NEGATIVE_INFINITY;
-      for (int i = 0; i < last; i++) {
-        max = Math.max(max, ld[base + i]);
-      }
-      float sum = 0f;
-      for (int i = 0; i < last; i++) {
-        float e = (float) Math.exp(ld[base + i] - max);
-        od[outBase + i] = e;
-        sum += e;
-      }
-      float inv = 1.0f / sum;
-      for (int i = 0; i < last; i++) {
-        od[outBase + i] *= inv;
-      }
+      VectorMath.softmaxRow(ld, lOff + r * last, od, r * last, last);
     }
     return out;
   }
@@ -445,7 +423,7 @@ public final class Ops {
     int[] shape = x.rawShape();
     int last = shape[shape.length - 1];
     int rows = x.numel() / last;
-    Tensor out = Tensor.zeros(x.shape());
+    Tensor out = Tensor.uninitialized(x.shape());
     float[] xd = x.data();
     int xOff = x.offset();
     float[] od = out.data();
@@ -482,7 +460,7 @@ public final class Ops {
     int[] shape = x.rawShape();
     int last = shape[shape.length - 1];
     int rows = x.numel() / last;
-    Tensor out = Tensor.zeros(x.shape());
+    Tensor out = Tensor.uninitialized(x.shape());
     float[] xd = x.data();
     float[] wd = weight.data();
     int xOff = x.offset();
@@ -554,8 +532,8 @@ public final class Ops {
     int[] shape = x.rawShape();
     int last = shape[shape.length - 1];
     int rows = x.numel() / last;
-    Tensor summed = Tensor.zeros(x.shape());
-    Tensor out = Tensor.zeros(x.shape());
+    Tensor summed = Tensor.uninitialized(x.shape());
+    Tensor out = Tensor.uninitialized(x.shape());
     float[] xd = x.data();
     float[] rd = residual.data();
     float[] sd = summed.data();
@@ -615,7 +593,7 @@ public final class Ops {
       int sz = sizes[p];
       int[] ns = shape.clone();
       ns[ns.length - 1] = sz;
-      Tensor part = Tensor.zeros(ns);
+      Tensor part = Tensor.uninitialized(ns);
       for (int r = 0; r < rows; r++) {
         System.arraycopy(x.data(), x.offset() + r * last + offset, part.data(), r * sz, sz);
       }

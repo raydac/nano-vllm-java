@@ -1,14 +1,11 @@
 package com.igormaznitsa.nanollvm.engine;
 
 import com.igormaznitsa.nanollvm.internal.EmptyArrays;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,9 +36,10 @@ public final class BlockManager {
   private static final long HASH_POLY = 0xC96C5795D7870F42L;
 
   private final int blockSize;
+  private final boolean prefixCacheEnabled;
   private final List<Block> blocks;
   private final Map<Long, Integer> hashToBlockId;
-  private final Deque<Integer> freeBlockIds;
+  private final LinkedHashSet<Integer> freeBlockIds;
   private final Set<Integer> usedBlockIds;
 
   /**
@@ -52,14 +50,23 @@ public final class BlockManager {
    * @throws IllegalArgumentException if {@code numBlocks < 1}
    */
   public BlockManager(final int numBlocks, final int blockSize) {
+    this(numBlocks, blockSize, true);
+  }
+
+  public BlockManager(
+    final int numBlocks,
+    final int blockSize,
+    final boolean prefixCacheEnabled
+  ) {
     if (numBlocks < 1) {
       throw new IllegalArgumentException("numBlocks must be >= 1");
     }
     this.blockSize = blockSize;
+    this.prefixCacheEnabled = prefixCacheEnabled;
     this.blocks = new ArrayList<>(numBlocks);
     this.hashToBlockId = new HashMap<>();
-    this.freeBlockIds = new ArrayDeque<>();
-    this.usedBlockIds = new HashSet<>();
+    this.freeBlockIds = LinkedHashSet.newLinkedHashSet(numBlocks);
+    this.usedBlockIds = HashSet.newHashSet(numBlocks);
     for (int i = 0; i < numBlocks; i++) {
       this.blocks.add(new Block(i));
       this.freeBlockIds.add(i);
@@ -82,23 +89,27 @@ public final class BlockManager {
       h ^= prefix;
       h *= 0x100000001B3L;
     }
-    ByteBuffer buf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+    byte[] all = new byte[8 + tokenIds.length * 4];
+    for (int b = 0; b < 8; b++) {
+      all[b] = (byte) (prefix >>> (b * 8));
+    }
+    int pos = 8;
     for (int token : tokenIds) {
-      buf.clear();
-      buf.putInt(token);
-      buf.flip();
-      while (buf.hasRemaining()) {
-        h ^= Byte.toUnsignedLong(buf.get());
-        h *= 0x100000001B3L;
-      }
+      int b0 = token & 0xFF;
+      int b1 = (token >>> 8) & 0xFF;
+      int b2 = (token >>> 16) & 0xFF;
+      int b3 = (token >>> 24) & 0xFF;
+      h = (h ^ b0) * 0x100000001B3L;
+      h = (h ^ b1) * 0x100000001B3L;
+      h = (h ^ b2) * 0x100000001B3L;
+      h = (h ^ b3) * 0x100000001B3L;
+      all[pos++] = (byte) b0;
+      all[pos++] = (byte) b1;
+      all[pos++] = (byte) b2;
+      all[pos++] = (byte) b3;
     }
     CRC32 crc = new CRC32();
-    ByteBuffer all = ByteBuffer.allocate(8 + tokenIds.length * 4).order(ByteOrder.LITTLE_ENDIAN);
-    all.putLong(prefix);
-    for (int token : tokenIds) {
-      all.putInt(token);
-    }
-    crc.update(all.array());
+    crc.update(all);
     return h ^ (crc.getValue() * HASH_POLY);
   }
 
@@ -109,10 +120,10 @@ public final class BlockManager {
    * @throws IllegalStateException if the free list is empty
    */
   private int allocateBlock() {
-    Integer blockId = this.freeBlockIds.pollFirst();
-    if (blockId == null) {
+    if (this.freeBlockIds.isEmpty()) {
       throw new IllegalStateException("no free KV blocks");
     }
+    int blockId = this.freeBlockIds.removeFirst();
     Block block = this.blocks.get(blockId);
     if (block.refCount() != 0) {
       throw new IllegalStateException("free block has refCount != 0");
@@ -147,9 +158,12 @@ public final class BlockManager {
    * @return cached full-page count, or {@code -1} if allocation cannot succeed
    */
   public int canAllocate(final Sequence seq) {
+    int numNewBlocks = seq.numBlocks();
+    if (!this.prefixCacheEnabled) {
+      return this.freeBlockIds.size() < numNewBlocks ? -1 : 0;
+    }
     long h = -1L;
     int numCachedBlocks = 0;
-    int numNewBlocks = seq.numBlocks();
     for (int i = 0; i < seq.numBlocks() - 1; i++) {
       int[] tokenIds = seq.block(i);
       h = computeHash(tokenIds, h);
@@ -252,6 +266,9 @@ public final class BlockManager {
    * @param seq sequence whose just-scheduled window should be published
    */
   public void hashBlocks(final Sequence seq) {
+    if (!this.prefixCacheEnabled) {
+      return;
+    }
     int start = seq.numCachedTokens() / this.blockSize;
     int end = (seq.numCachedTokens() + seq.numScheduledTokens()) / this.blockSize;
     if (start == end) {

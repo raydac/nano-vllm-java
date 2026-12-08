@@ -15,6 +15,7 @@ import com.igormaznitsa.nanollvm.internal.GgufDequant;
 import com.igormaznitsa.nanollvm.models.internal.PackedWeight;
 import com.igormaznitsa.nanollvm.tensor.kernels.DenseF32LinearKernel;
 import com.igormaznitsa.nanollvm.tensor.kernels.PackedLinearKernel;
+import com.igormaznitsa.nanollvm.tensor.kernels.PackedTernaryLinearKernel;
 
 /**
  * Affine map {@code y = x Wᵀ (+ bias)} bound to one weight matrix at layer construction.
@@ -22,7 +23,8 @@ import com.igormaznitsa.nanollvm.tensor.kernels.PackedLinearKernel;
  * <p>Dense float32 and packed layouts use separate implementations; packed kernels fix the GGML
  * dequant in a lambda so the forward path does not switch on type every call.
  */
-public sealed interface LinearKernel permits DenseF32LinearKernel, PackedLinearKernel {
+public sealed interface LinearKernel
+  permits DenseF32LinearKernel, PackedLinearKernel, PackedTernaryLinearKernel {
 
   static LinearKernel of(final Tensor weight) {
     return DenseF32LinearKernel.of(weight);
@@ -45,6 +47,16 @@ public sealed interface LinearKernel permits DenseF32LinearKernel, PackedLinearK
     };
   }
 
+  static LinearKernel ofTernary(
+    final byte[] packed,
+    final int packedRows,
+    final int inFeatures,
+    final float scale,
+    final String name
+  ) {
+    return PackedTernaryLinearKernel.of(packed, packedRows, inFeatures, scale, name);
+  }
+
   private static LinearKernel packed(
     final PackedWeight weight,
     final String name,
@@ -52,10 +64,16 @@ public sealed interface LinearKernel permits DenseF32LinearKernel, PackedLinearK
   ) {
     int in = weight.size(1);
     int numel = weight.numel();
-    return PackedLinearKernel.of(weight, name, (row, dst) ->
+    MatmulRuntime.PackedRowDequant dequant = (row, dst) ->
       GgufDequant.dequantizeRange(
         weight.rawPacked(), ggmlType, numel,
-        Math.multiplyExact(row, in), in, dst, 0));
+        Math.multiplyExact(row, in), in, dst, 0);
+    if (GgufDequant.supportsFusedDot(ggmlType)) {
+      MatmulRuntime.PackedRowDot rowDot = (row, x, xOff) ->
+        GgufDequant.dotRow(weight.rawPacked(), ggmlType, numel, row, in, x, xOff);
+      return PackedLinearKernel.of(weight, name, dequant, rowDot);
+    }
+    return PackedLinearKernel.of(weight, name, dequant);
   }
 
   int inFeatures();

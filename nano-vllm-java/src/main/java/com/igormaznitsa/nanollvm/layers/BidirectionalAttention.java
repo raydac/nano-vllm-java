@@ -81,11 +81,15 @@ public final class BidirectionalAttention {
       throw new IllegalArgumentException("q/k/v last dim must be numHeads*headDim");
     }
 
-    Tensor out = Tensor.zeros(seq, qWidth);
-    int work = this.numHeads * seq;
+    Tensor out = Tensor.uninitialized(seq, qWidth);
     MatmulRuntime runtime = context != null && context.matmul() != null
       ? context.matmul()
       : MatmulRuntime.sequential();
+    if (seq >= 32) {
+      this.attendByMatmul(q, k, v, out, seq, qWidth, runtime);
+      return out;
+    }
+    int work = this.numHeads * seq;
     int cost = work * Math.max(seq, 1);
     if (cost < 256) {
       this.attendJobs(0, work, q, k, v, out, seq, qWidth);
@@ -94,6 +98,54 @@ public final class BidirectionalAttention {
     runtime.parallelRanges(
       work, (start, end) -> this.attendJobs(start, end, q, k, v, out, seq, qWidth));
     return out;
+  }
+
+  private void attendByMatmul(
+    final Tensor q,
+    final Tensor k,
+    final Tensor v,
+    final Tensor out,
+    final int seq,
+    final int width,
+    final MatmulRuntime runtime
+  ) {
+    float[] qd = q.data();
+    float[] kd = k.data();
+    float[] vd = v.data();
+    float[] od = out.data();
+    int qOff = q.offset();
+    int kOff = k.offset();
+    int vOff = v.offset();
+    int dim = this.headDim;
+    float s = this.scale;
+    runtime.parallelRanges(this.numHeads, (start, end) -> {
+      float[] query = new float[seq * dim];
+      float[] key = new float[seq * dim];
+      float[] scores = new float[seq * seq];
+      float[] valueT = new float[dim * seq];
+      float[] mixed = new float[seq * dim];
+      for (int head = start; head < end; head++) {
+        int headBase = head * dim;
+        for (int row = 0; row < seq; row++) {
+          System.arraycopy(qd, qOff + row * width + headBase, query, row * dim, dim);
+          System.arraycopy(kd, kOff + row * width + headBase, key, row * dim, dim);
+          int vSrc = vOff + row * width + headBase;
+          for (int d = 0; d < dim; d++) {
+            valueT[d * seq + row] = vd[vSrc + d];
+          }
+        }
+        runtime.linear(query, 0, key, 0, null, scores, 0, seq, dim, seq);
+        for (int row = 0; row < seq; row++) {
+          int rowBase = row * seq;
+          VectorMath.scale(scores, rowBase, s, scores, rowBase, seq);
+          VectorMath.softmaxRow(scores, rowBase, scores, rowBase, seq);
+        }
+        runtime.linear(scores, 0, valueT, 0, null, mixed, 0, seq, seq, dim);
+        for (int row = 0; row < seq; row++) {
+          System.arraycopy(mixed, row * dim, od, row * width + headBase, dim);
+        }
+      }
+    });
   }
 
   private void attendJobs(

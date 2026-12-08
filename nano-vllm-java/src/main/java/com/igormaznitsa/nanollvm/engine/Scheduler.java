@@ -96,7 +96,10 @@ public final class Scheduler {
       ? List.of(config.eos())
       : List.copyOf(config.stopTokenIds());
     this.blockSize = config.kvcacheBlockSize();
-    this.blockManager = new BlockManager(config.numKvcacheBlocks(), config.kvcacheBlockSize());
+    Config.HfConfig hf = config.hfConfig();
+    boolean prefixCache = hf.convLCache() <= 0 && !hf.hasLinearAttentionLayers();
+    this.blockManager = new BlockManager(
+      config.numKvcacheBlocks(), config.kvcacheBlockSize(), prefixCache);
     this.onSequenceReleased = requireNonNull(onSequenceReleased, "onSequenceReleased");
   }
 

@@ -144,7 +144,7 @@ public final class Yolo26Model {
     }
     if (!request.classMinProbabilities().isEmpty() && !this.emitsObjects()) {
       throw new IllegalArgumentException(
-          "addClass applies to detection, segmentation, pose, and oriented boxes");
+        "addClass applies to detection, segmentation, pose, and oriented boxes");
     }
     if (this.emitsObjects()) {
       this.requireKnownClasses(request);

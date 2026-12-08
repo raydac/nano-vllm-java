@@ -132,7 +132,7 @@ public class VocabParallelEmbedding {
   public Tensor forward(final Tensor inputIds, final Context context) {
     int n = inputIds.numel();
     int dim = this.embeddingKernel.embeddingDim();
-    Tensor out = Tensor.zeros(n, dim);
+    Tensor out = Tensor.uninitialized(n, dim);
     MatmulRuntime runtime = context != null && context.matmul() != null
       ? context.matmul()
       : MatmulRuntime.sequential();
@@ -232,7 +232,7 @@ public class VocabParallelEmbedding {
         int[] cu = ctx.cuSeqlensQ();
         int batch = cu.length - 1;
         int dim = x.size(x.ndim() - 1);
-        Tensor gathered = Tensor.zeros(batch, dim);
+        Tensor gathered = Tensor.uninitialized(batch, dim);
         for (int i = 0; i < batch; i++) {
           int idx = cu[i + 1] - 1;
           System.arraycopy(x.data(), x.offset() + idx * dim, gathered.data(), i * dim, dim);
@@ -246,7 +246,7 @@ public class VocabParallelEmbedding {
       if (hidden.numel() % in != 0) {
         throw new IllegalArgumentException("hidden last dim mismatch");
       }
-      Tensor y = Tensor.zeros(rows, out);
+      Tensor y = Tensor.uninitialized(rows, out);
       this.linearKernel.apply(hidden.data(), hidden.offset(), null, y.data(), 0, rows, matmul);
       return y;
     }

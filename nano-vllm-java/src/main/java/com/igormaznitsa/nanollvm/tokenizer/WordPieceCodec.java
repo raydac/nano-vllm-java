@@ -17,6 +17,8 @@ final class WordPieceCodec implements TokenCodec {
   private final boolean bertSplit;
   private final String continuingPrefix;
   private final String unkToken;
+  private final CharTrie rootTrie;
+  private final CharTrie continuingTrie;
 
   private WordPieceCodec(
     final TokenVocab vocab,
@@ -30,6 +32,10 @@ final class WordPieceCodec implements TokenCodec {
     this.bertSplit = bertSplit;
     this.continuingPrefix = requireNonNull(continuingPrefix, "continuingPrefix");
     this.unkToken = requireNonNull(unkToken, "unkToken");
+    this.rootTrie = CharTrie.fromVocab(vocab.entries());
+    this.continuingTrie = continuingPrefix.isEmpty()
+      ? this.rootTrie
+      : CharTrie.fromPrefixedVocab(vocab.entries(), continuingPrefix);
   }
 
   static WordPieceCodec metaspace(final TokenVocab vocab, final boolean prependMetaSpace) {
@@ -142,24 +148,26 @@ final class WordPieceCodec implements TokenCodec {
     if (unk == null) {
       unk = this.vocab.id("<unk>");
     }
+    int length = text.length();
     int i = 0;
     boolean first = true;
-    while (i < text.length()) {
+    while (i < length) {
+      CharTrie.Node node = (useContinuingPrefix && !first)
+        ? this.continuingTrie.root()
+        : this.rootTrie.root();
       int matchedEnd = -1;
-      Integer matchedId = null;
-      for (int end = text.length(); end > i; end--) {
-        String candidate = text.substring(i, end);
-        if (useContinuingPrefix && !first && !this.continuingPrefix.isEmpty()) {
-          candidate = this.continuingPrefix + candidate;
-        }
-        Integer id = this.vocab.id(candidate);
-        if (id != null) {
-          matchedEnd = end;
-          matchedId = id;
+      int matchedId = -1;
+      for (int pos = i; pos < length; pos++) {
+        node = node.next(text.charAt(pos));
+        if (node == null) {
           break;
         }
+        if (node.tokenId >= 0) {
+          matchedEnd = pos + 1;
+          matchedId = node.tokenId;
+        }
       }
-      if (matchedId == null) {
+      if (matchedId < 0) {
         if (unk == null) {
           throw new IllegalStateException("missing vocab piece at index " + i + " and no [UNK]");
         }

@@ -19,6 +19,7 @@ final class UnigramCodec implements TokenCodec {
   private final TokenVocab vocab;
   private final UnigramScores scores;
   private final boolean prependMetaSpace;
+  private final CharTrie trie;
 
   UnigramCodec(
     final TokenVocab vocab,
@@ -31,6 +32,7 @@ final class UnigramCodec implements TokenCodec {
     if (!this.scores.isPresent()) {
       throw new ModelLoadException("Unigram tokenizer is missing piece scores");
     }
+    this.trie = CharTrie.fromVocab(vocab.entries());
   }
 
   private static void emitUnk(
@@ -94,7 +96,6 @@ final class UnigramCodec implements TokenCodec {
       return List.of();
     }
     int n = text.length();
-    int maxPiece = this.scores.maxPieceChars();
     float[] table = this.scores.scores();
     int unkId = this.scores.unkId();
     double[] best = new double[n + 1];
@@ -104,26 +105,36 @@ final class UnigramCodec implements TokenCodec {
     Arrays.fill(prev, -1);
     best[0] = 0.0;
 
-    for (int end = 1; end <= n; end++) {
-      int startMin = Math.max(0, end - maxPiece);
-      for (int start = startMin; start < end; start++) {
-        if (best[start] == Double.NEGATIVE_INFINITY) {
+    CharTrie.Node root = this.trie.root();
+    for (int start = 0; start < n; start++) {
+      if (start > 0 && best[start] == Double.NEGATIVE_INFINITY) {
+        emitUnk(text, start, unkId, table, best, prev, tokenAt);
+      }
+      double baseScore = best[start];
+      if (baseScore == Double.NEGATIVE_INFINITY) {
+        continue;
+      }
+      CharTrie.Node node = root;
+      for (int pos = start; pos < n; pos++) {
+        node = node.next(text.charAt(pos));
+        if (node == null) {
+          break;
+        }
+        int id = node.tokenId;
+        if (id < 0 || id >= table.length) {
           continue;
         }
-        Integer id = this.vocab.id(text.substring(start, end));
-        if (id == null || id < 0 || id >= table.length) {
-          continue;
-        }
-        double score = best[start] + table[id];
+        int end = pos + 1;
+        double score = baseScore + table[id];
         if (score > best[end]) {
           best[end] = score;
           prev[end] = start;
           tokenAt[end] = id;
         }
       }
-      if (best[end] == Double.NEGATIVE_INFINITY) {
-        emitUnk(text, end, unkId, table, best, prev, tokenAt);
-      }
+    }
+    if (best[n] == Double.NEGATIVE_INFINITY) {
+      emitUnk(text, n, unkId, table, best, prev, tokenAt);
     }
 
     if (best[n] == Double.NEGATIVE_INFINITY) {

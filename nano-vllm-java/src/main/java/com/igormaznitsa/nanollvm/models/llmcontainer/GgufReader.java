@@ -55,11 +55,11 @@ public final class GgufReader implements AutoCloseable, GgufTokenizerSource {
         this.map = ChannelBytes.readHeap(opened, size);
         this.channel = null;
         opened.close();
+        this.tensorDataBase = this.parseContainer(this.map, this.map.capacity());
       } else {
-        this.map = readHeader(opened, size);
         this.channel = opened;
+        this.tensorDataBase = this.readAndParseLargeHeader(opened, size);
       }
-      this.tensorDataBase = this.parseContainer(this.map, this.map.capacity());
     } catch (IOException | RuntimeException e) {
       try {
         opened.close();
@@ -227,6 +227,17 @@ public final class GgufReader implements AutoCloseable, GgufTokenizerSource {
     return cursor;
   }
 
+  private static ByteBuffer readPrefix(final FileChannel channel, final long size)
+    throws IOException {
+    if (size > Integer.MAX_VALUE) {
+      throw new IOException("GGUF header larger than 2GiB");
+    }
+    ByteBuffer buf = ByteBuffer.allocate((int) size).order(ByteOrder.LITTLE_ENDIAN);
+    ChannelBytes.readFully(channel, 0L, buf);
+    buf.clear();
+    return buf;
+  }
+
   private long parseContainer(final ByteBuffer map, final long size) throws IOException {
     int magic = map.getInt(0);
     if (magic != GGUF_MAGIC) {
@@ -369,43 +380,29 @@ public final class GgufReader implements AutoCloseable, GgufTokenizerSource {
     return info;
   }
 
-  private static ByteBuffer readHeader(final FileChannel channel, final long fileSize)
+  private long readAndParseLargeHeader(final FileChannel channel, final long fileSize)
     throws IOException {
     long prefix = Math.min(fileSize, 64L * 1024 * 1024);
-    ByteBuffer header = readPrefix(channel, prefix);
-    while (headerEnd(header) > header.capacity()) {
+    while (true) {
+      ByteBuffer header = readPrefix(channel, prefix);
+      this.metadata.clear();
+      this.tensors.clear();
+      try {
+        long base = this.parseContainer(header, fileSize);
+        if (base <= header.capacity()) {
+          this.map = header;
+          return base;
+        }
+      } catch (IllegalStateException truncated) {
+        if (prefix >= fileSize || prefix >= 256L * 1024 * 1024) {
+          throw new IOException("GGUF header exceeds " + prefix + " bytes", truncated);
+        }
+      }
       if (prefix >= fileSize || prefix >= 256L * 1024 * 1024) {
         throw new IOException("GGUF header exceeds " + prefix + " bytes");
       }
       prefix = Math.min(fileSize, prefix * 2);
-      header = readPrefix(channel, prefix);
     }
-    return header;
-  }
-
-  private static long headerEnd(final ByteBuffer header) throws IOException {
-    try {
-      return new GgufReader(Path.of("header"),
-        header.slice().order(ByteOrder.LITTLE_ENDIAN)).tensorDataBase;
-    } catch (IllegalStateException truncated) {
-      return header.capacity() + 1L;
-    } catch (IOException exceeds) {
-      if (exceeds.getMessage() != null && exceeds.getMessage().contains("exceeds file size")) {
-        return header.capacity() + 1L;
-      }
-      throw exceeds;
-    }
-  }
-
-  private static ByteBuffer readPrefix(final FileChannel channel, final long size)
-    throws IOException {
-    if (size > Integer.MAX_VALUE) {
-      throw new IOException("GGUF header larger than 2GiB");
-    }
-    ByteBuffer buf = ByteBuffer.allocate((int) size).order(ByteOrder.LITTLE_ENDIAN);
-    ChannelBytes.readFully(channel, 0L, buf);
-    buf.clear();
-    return buf;
   }
 
   /**
@@ -430,8 +427,17 @@ public final class GgufReader implements AutoCloseable, GgufTokenizerSource {
     this.requireOpen();
     TensorInfo info = this.info(name);
     ByteBuffer payload = this.payload(name, info);
-    byte[] packed = new byte[payload.remaining()];
-    payload.get(packed);
+    byte[] packed;
+    if (this.channel != null
+      && payload.hasArray()
+      && payload.arrayOffset() == 0
+      && payload.position() == 0
+      && payload.remaining() == payload.array().length) {
+      packed = payload.array();
+    } else {
+      packed = new byte[payload.remaining()];
+      payload.get(packed);
+    }
     return new PackedWeight(packed, info.ggmlType, toJavaShape(info.dims()), info.numel);
   }
 
@@ -529,10 +535,7 @@ public final class GgufReader implements AutoCloseable, GgufTokenizerSource {
       }
       this.require((int) len);
       byte[] bytes = new byte[(int) len];
-      int pos = (int) this.position;
-      for (int i = 0; i < bytes.length; i++) {
-        bytes[i] = this.map.get(pos + i);
-      }
+      this.map.get((int) this.position, bytes);
       this.position += len;
       return new String(bytes, UTF_8);
     }

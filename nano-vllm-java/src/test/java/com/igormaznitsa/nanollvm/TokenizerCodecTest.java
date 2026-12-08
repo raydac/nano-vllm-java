@@ -210,4 +210,100 @@ final class TokenizerCodecTest {
     assertTrue(tok.decode(ids).toLowerCase(java.util.Locale.ROOT).contains("hello"));
     assertFalse(tok.encode("Café ™").isEmpty());
   }
+
+  @Test
+  void gpt2BpePreservesSpecialTokensAfterPunctuationAndSpaces() {
+    Tokenizer tok = Tokenizer.fromJsonDocuments("""
+        {
+          "model": {
+            "type": "BPE",
+            "vocab": {
+              "What": 0, "Ġis": 1, "Ġ2": 2, "+": 3, "2": 4, "?": 5,
+              ".": 6, "!": 7, "Ġ": 8, "Hello": 9, "Answer": 10, "Ġbriefly": 11,
+              "Ċ": 12, "user": 13, "<|im_start|>": 14, "<|im_end|>": 15,
+              "W": 16, "h": 17, "a": 18, "t": 19, "i": 20, "s": 21,
+              "H": 22, "e": 23, "l": 24, "o": 25, "A": 26, "n": 27, "w": 28, "r": 29,
+              "b": 30, "f": 31, "y": 32, "<": 33, "|": 34, "m": 35, "_": 36, "d": 37, ">": 38
+            },
+            "merges": [
+              "W h", "Wh a", "Wha t",
+              "Ġ i", "Ġi s",
+              "Ġ 2",
+              "H e", "He l", "Hel l", "Hell o",
+              "A n", "An s", "Ans w", "Answ e", "Answe r",
+              "Ġ b", "Ġb r", "Ġbr i", "Ġbri e", "Ġbrie f", "Ġbrief l", "Ġbriefl y",
+              "u s", "us e", "use r"
+            ]
+          },
+          "added_tokens": [
+            {"id": 14, "content": "<|im_start|>", "special": true},
+            {"id": 15, "content": "<|im_end|>", "special": true}
+          ]
+        }
+        """,
+      "{\"eos_token\":\"<|im_end|>\"}",
+      null,
+      "{\"vocab_size\":39}");
+
+    String questionText = "<|im_start|>user\nWhat is 2+2?<|im_end|>\n";
+    List<Integer> question = tok.encode(questionText);
+    assertEquals(questionText, tok.decode(question, false));
+    assertEquals(List.of(14, 13, 12, 0, 1, 2, 3, 4, 5, 15, 12), question);
+
+    String periodText = "Answer briefly.<|im_end|>";
+    List<Integer> period = tok.encode(periodText);
+    assertEquals(periodText, tok.decode(period, false));
+    assertEquals(List.of(10, 11, 6, 15), period);
+
+    String bangText = "Hello!<|im_end|>";
+    List<Integer> bang = tok.encode(bangText);
+    assertEquals(bangText, tok.decode(bang, false));
+    assertEquals(List.of(9, 7, 15), bang);
+
+    String spaceText = "Hello <|im_end|>";
+    List<Integer> space = tok.encode(spaceText);
+    assertEquals(spaceText, tok.decode(space, false));
+    assertEquals(List.of(9, 8, 15), space);
+  }
+
+  @Test
+  void qwenChatTemplateRoundTripsWithoutDuplicatingSpecialPrefixesWhenPresent() {
+    Path path = OptionalModelAssumptions.requireQwen3();
+    Tokenizer tok = Tokenizer.fromPretrained(path);
+    String prompt = tok.applyChatTemplate(
+      List.of(
+        java.util.Map.of("role", "system", "content", "Answer briefly. Close </think> first."),
+        java.util.Map.of("role", "user", "content", "What is 2+2?"),
+        java.util.Map.of("role", "assistant", "content", "4!"),
+        java.util.Map.of("role", "user", "content", "Hello ")),
+      true,
+      true);
+    List<Integer> ids = tok.encode(prompt);
+    assertEquals(prompt, tok.decode(ids, false));
+  }
+
+  @Test
+  void heapBpeMergesLongChunksWithLeftmostTieBreaking() {
+    Tokenizer tok = Tokenizer.fromJsonDocuments("""
+        {
+          "model": {
+            "type": "BPE",
+            "vocab": {
+              "▁": 0, "a": 1, "b": 2, "ab": 3, "abab": 4, "x": 5, "xx": 6, "</s>": 7
+            },
+            "merges": [
+              "a b",
+              "ab ab",
+              "x x"
+            ]
+          },
+          "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "add_prefix_space": false}
+        }
+        """,
+      "{\"eos_token\":\"</s>\"}",
+      null,
+      "{\"vocab_size\":8}");
+
+    assertEquals(List.of(0, 4, 4, 4, 4, 4, 6, 5), tok.encode("ababababababababababxxx"));
+  }
 }

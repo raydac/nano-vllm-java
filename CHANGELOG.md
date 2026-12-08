@@ -10,13 +10,21 @@ Development snapshot after the **1.5.0** public release.
 
 ### Added
 
-- BitNet b1.58 chat loads from the packed Hugging Face folder (`microsoft/bitnet-b1.58-2B-4T`). `./models/download-bitnet-b1.58-2b-4t.sh` fetches it. Replies use the Llama 3 header turns. The file is about 1.2 GB; the unpacked weights need about 12 GB of heap.
+- BitNet b1.58 chat loads from the packed Hugging Face folder (`microsoft/bitnet-b1.58-2B-4T`). `./models/download-bitnet-b1.58-2b-4t.sh` fetches it. Replies use the Llama 3 header turns. The ternary projections stay packed in uint8 (~1.2 GB) instead of expanding to ~12 GB of float32.
 - BitNet embeddings load from the 0.6B I2_S GGUF (`microsoft/bitnet-embedding-0.6b`). `./models/download-bitnet-embedding-0.6b.sh` fetches it. The vector is the last token, L2-normalized. Put the task prefix on the text yourself. The Gemma-backbone 270M file is not loaded.
 - Tiny Voca speaks text to a WAV (`n4ze3m/tiny-voca` and the Russian `egnch/tiny-voca-ru` checkpoint). `./models/download-tiny-voca.sh` and `./models/download-tiny-voca-ru.sh` fetch the weights, and the interactive example lists both. The speaker, speed, pitch, and range are set with `optionalData` when the model is opened (`SYNTHESIS_VOICE`, `SYNTHESIS_SPEED`, `SYNTHESIS_PITCH`, `SYNTHESIS_RANGE`). Russian prepositions with no vowel, such as «в», stay in the audio and join the next word.
+
+### Changed
+
+- Internal inference hot paths are faster and use less memory without changing the public API: Qwen3.5 Gated DeltaNet runs contiguous SIMD across parallel value heads, LFM2 ShortConv uses transposed SIMD without decode allocations, GQA decode shares K/V reads across query-head groups, prefill uses register-blocked K-tiled GEMM and skips intermediate LM-head projections, GGUF Q8_0/Q4_0/Q4_K/Q6_K/IQ4_NL/I2_S/F16/BF16 use fused row dot products with zero-allocation Q3_K/IQ1_M dequant, activation workspace buffers skip redundant zeroing on overwrite-all ops, `MatmulRuntime` dispatches directly on the caller thread without global map contention, RoPE tables grow lazily and run SIMD with linear/Llama 3/YaRN scaling, top-k sampling prunes logits before softmax, Whisper cross-attention pre-packs encoder K/V once per chunk with SIMD LayerNorm, Conv2d fuses bias and tiled SiLU, ConvTranspose1d caches packed weights, Tiny Voca uses parallel matmul attention and parallel FFT frames, and BPE/Unigram/WordPiece tokenizers use heap/trie algorithms.
 
 ### Fixed
 
 - YOLO26 class name lists ship in `models/YOLO26n/<task>/classes.txt`. A clone can load the nano ONNX files. The download script still fetches only the weights. Depth has no list.
+- GPT-2 byte-BPE tokenization no longer consumes special tokens such as `<|im_end|>` or `<|eot_id|>` into punctuation or spaces that immediately precede them.
+- Hybrid recurrent and short-convolution models (Qwen3.5 Gated DeltaNet and LFM2 ShortConv) no longer reuse KV prefix-cache hits without matching recurrent/conv state across multi-turn prompts.
+- Concurrent Whisper and Piper calls sharing one `LlmModel` no longer race on mutable mask state.
+- Causal `GroupedEncoderAttention` honors sliding windows, tiny-temperature sampling and all-`-Infinity` softmax rows no longer produce `NaN`, Whisper log-mel uses a periodic Hann window with PyTorch reflect padding and the full Nyquist bin, safetensors validates the full 64-bit header length, and TornadoVM attention/decoder plans no longer reuse stale device K/V caches across pooled buffers or new sequences.
 
 ## [1.5.0] — 2026-11-21
 

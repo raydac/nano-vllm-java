@@ -30,6 +30,7 @@ import com.igormaznitsa.nanollvm.layers.Norms.RotaryEmbedding.Tables;
 import com.igormaznitsa.nanollvm.layers.VocabParallelEmbedding;
 import com.igormaznitsa.nanollvm.layers.VocabParallelEmbedding.ParallelLMHead;
 import com.igormaznitsa.nanollvm.llm.Config;
+import com.igormaznitsa.nanollvm.tensor.LinearKernel;
 import com.igormaznitsa.nanollvm.tensor.Ops;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
 import java.util.List;
@@ -60,6 +61,15 @@ public record BitNetForCausalLM(BitNetModel model, ParallelLMHead lmHead) implem
     BitNetModel model = new BitNetModel(config, weights);
     Tensor lmWeight = weights.find(LM_HEAD).orElseGet(() -> model.embedTokens().weight());
     return new BitNetForCausalLM(model, new ParallelLMHead(lmWeight));
+  }
+
+  private static Linear projectionOf(final WeightBag weights, final String name) {
+    return weights.findBitNet(name)
+      .map(packed -> new Linear(
+        LinearKernel.ofTernary(
+          packed.rawPacked(), packed.packedRows(), packed.cols(), packed.scale(), packed.name()),
+        null))
+      .orElseGet(() -> new Linear.Row(weights.require(name)));
   }
 
   @Override
@@ -94,6 +104,9 @@ public record BitNetForCausalLM(BitNetModel model, ParallelLMHead lmHead) implem
 
   record BitNetAttention(
     BitLinear qkvProj,
+    Linear qProj,
+    Linear kProj,
+    Linear vProj,
     BitLinear oProj,
     RotaryEmbedding rotaryEmb,
     Attention attn,
@@ -111,8 +124,9 @@ public record BitNetForCausalLM(BitNetModel model, ParallelLMHead lmHead) implem
 
     private BitNetAttention(final BitNetAttention assembled) {
       this(
-        assembled.qkvProj, assembled.oProj, assembled.rotaryEmb, assembled.attn,
-        assembled.attnSubNorm, assembled.numHeads, assembled.numKvHeads, assembled.headDim,
+        assembled.qkvProj, assembled.qProj, assembled.kProj, assembled.vProj, assembled.oProj,
+        assembled.rotaryEmb, assembled.attn, assembled.attnSubNorm,
+        assembled.numHeads, assembled.numKvHeads, assembled.headDim,
         assembled.qSize, assembled.kvSize);
     }
 
@@ -129,10 +143,20 @@ public record BitNetForCausalLM(BitNetModel model, ParallelLMHead lmHead) implem
       int kvSize = numKvHeads * headDim;
       float scaling = (float) Math.pow(headDim, -0.5);
       String prefix = selfAttn(layerIndex);
+      boolean fusedQkv = weights.has(prefix + QKV_PROJ_WEIGHT);
+      BitLinear qkv = fusedQkv
+        ? new BitLinear(new Linear.Qkv(weights.require(prefix + QKV_PROJ_WEIGHT)))
+        : null;
+      Linear q = fusedQkv ? null : projectionOf(weights, prefix + "q_proj.weight");
+      Linear k = fusedQkv ? null : projectionOf(weights, prefix + "k_proj.weight");
+      Linear v = fusedQkv ? null : projectionOf(weights, prefix + "v_proj.weight");
       return new BitNetAttention(
-        new BitLinear(new Linear.Qkv(weights.require(prefix + QKV_PROJ_WEIGHT))),
-        new BitLinear(new Linear.Row(weights.require(prefix + O_PROJ_WEIGHT))),
-        ropes.get(headDim, headDim, config.maxPositionEmbeddings(), ropeTheta(config)),
+        qkv,
+        q,
+        k,
+        v,
+        new BitLinear(projectionOf(weights, prefix + O_PROJ_WEIGHT)),
+        WeightLayers.rope(ropes, config, headDim, ropeTheta(config)),
         new Attention(numHeads, headDim, scaling, numKvHeads, layerIndex),
         new RMSNorm(weights.require(prefix + ATTN_SUB_NORM), config.rmsNormEps()),
         numHeads,
@@ -143,11 +167,23 @@ public record BitNetForCausalLM(BitNetModel model, ParallelLMHead lmHead) implem
     }
 
     Tensor forward(final Tensor positions, final Tensor hiddenStates, final Context context) {
-      Tensor qkv = this.qkvProj.forward(hiddenStates, context);
-      Tensor[] parts = Ops.splitLast(qkv, this.qSize, this.kvSize, this.kvSize);
-      Tensor q = parts[0].reshape(parts[0].size(0), this.numHeads, this.headDim);
-      Tensor k = parts[1].reshape(parts[1].size(0), this.numKvHeads, this.headDim);
-      Tensor v = parts[2].reshape(parts[2].size(0), this.numKvHeads, this.headDim);
+      Tensor q;
+      Tensor k;
+      Tensor v;
+      if (this.qkvProj != null) {
+        Tensor qkv = this.qkvProj.forward(hiddenStates, context);
+        Tensor[] parts = Ops.splitLast(qkv, this.qSize, this.kvSize, this.kvSize);
+        int tokens = parts[0].size(0);
+        q = parts[0].reshape(tokens, this.numHeads, this.headDim);
+        k = parts[1].reshape(tokens, this.numKvHeads, this.headDim);
+        v = parts[2].reshape(tokens, this.numKvHeads, this.headDim);
+      } else {
+        int tokens = hiddenStates.size(0);
+        Tensor quantized = BitNetMath.quantize(hiddenStates);
+        q = this.qProj.forward(quantized, context).reshape(tokens, this.numHeads, this.headDim);
+        k = this.kProj.forward(quantized, context).reshape(tokens, this.numKvHeads, this.headDim);
+        v = this.vProj.forward(quantized, context).reshape(tokens, this.numKvHeads, this.headDim);
+      }
       Tensor[] rotated = this.rotaryEmb.forward(positions, q, k, context);
       Tensor attended = this.attn.forward(rotated[0], rotated[1], v, context);
       Tensor flat = attended.reshape(attended.size(0), this.numHeads * this.headDim);
@@ -155,13 +191,21 @@ public record BitNetForCausalLM(BitNetModel model, ParallelLMHead lmHead) implem
     }
   }
 
-  record BitNetMlp(BitLinear gateUpProj, BitLinear downProj, RMSNorm ffnSubNorm) {
+  record BitNetMlp(
+    BitLinear gateUpProj,
+    Linear gateProj,
+    Linear upProj,
+    BitLinear downProj,
+    RMSNorm ffnSubNorm
+  ) {
     BitNetMlp(final Config.HfConfig config, final WeightBag weights, final int layerIndex) {
       this(assemble(config, weights, layerIndex));
     }
 
     private BitNetMlp(final BitNetMlp assembled) {
-      this(assembled.gateUpProj, assembled.downProj, assembled.ffnSubNorm);
+      this(
+        assembled.gateUpProj, assembled.gateProj, assembled.upProj,
+        assembled.downProj, assembled.ffnSubNorm);
     }
 
     private static BitNetMlp assemble(
@@ -170,14 +214,30 @@ public record BitNetForCausalLM(BitNetModel model, ParallelLMHead lmHead) implem
       final int layerIndex
     ) {
       String prefix = mlp(layerIndex);
+      boolean fused = weights.has(prefix + GATE_UP_PROJ_WEIGHT);
+      BitLinear gateUp = fused
+        ? new BitLinear(new Linear.Merged(weights.require(prefix + GATE_UP_PROJ_WEIGHT)))
+        : null;
+      Linear gate = fused ? null : projectionOf(weights, prefix + "gate_proj.weight");
+      Linear up = fused ? null : projectionOf(weights, prefix + "up_proj.weight");
       return new BitNetMlp(
-        new BitLinear(new Linear.Merged(weights.require(prefix + GATE_UP_PROJ_WEIGHT))),
-        new BitLinear(new Linear.Row(weights.require(prefix + DOWN_PROJ_WEIGHT))),
+        gateUp,
+        gate,
+        up,
+        new BitLinear(projectionOf(weights, prefix + DOWN_PROJ_WEIGHT)),
         new RMSNorm(weights.require(prefix + FFN_SUB_NORM), config.rmsNormEps()));
     }
 
     Tensor forward(final Tensor hidden, final Context context) {
-      Tensor product = BitNetMath.reluSquaredAndMul(this.gateUpProj.forward(hidden, context));
+      Tensor product;
+      if (this.gateUpProj != null) {
+        product = BitNetMath.reluSquaredAndMul(this.gateUpProj.forward(hidden, context));
+      } else {
+        Tensor quantized = BitNetMath.quantize(hidden);
+        product = BitNetMath.reluSquaredAndMul(
+          this.gateProj.forward(quantized, context),
+          this.upProj.forward(quantized, context));
+      }
       return this.downProj.forward(this.ffnSubNorm.forward(product), context);
     }
   }

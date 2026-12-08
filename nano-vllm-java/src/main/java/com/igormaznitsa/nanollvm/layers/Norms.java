@@ -6,6 +6,8 @@ import com.igormaznitsa.nanollvm.internal.Context;
 import com.igormaznitsa.nanollvm.tensor.MatmulRuntime;
 import com.igormaznitsa.nanollvm.tensor.Ops;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
+import com.igormaznitsa.nanollvm.tensor.VectorMath;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -166,9 +168,14 @@ public final class Norms {
    * the frequency base is that width, and the tail is copied unchanged.
    */
   public static final class RotaryEmbedding {
+    private static final int INITIAL_CACHE_POSITIONS = 4096;
+
     private final int headSize;
     private final int rotaryDim;
-    private final Tensor cosSinCache;
+    private final int maxPositionEmbeddings;
+    private final double[] invFreq;
+    private final double attentionFactor;
+    private volatile float[] cosSinCache;
 
     /**
      * Full-head RoPE. {@code rotaryDim} must equal {@code headSize}.
@@ -181,14 +188,16 @@ public final class Norms {
      */
     public RotaryEmbedding(final int headSize, final int rotaryDim, final int maxPositionEmbeddings,
                            final float base) {
-      this(headSize, rotaryDim, maxPositionEmbeddings, defaultInvFreq(headSize, rotaryDim, base));
+      this(headSize, rotaryDim, maxPositionEmbeddings, defaultInvFreq(headSize, rotaryDim, base),
+        1.0);
     }
 
     private RotaryEmbedding(
       final int headSize,
       final int rotaryDim,
       final int maxPositionEmbeddings,
-      final float[] invFreq
+      final double[] invFreq,
+      final double attentionFactor
     ) {
       if (rotaryDim <= 0 || rotaryDim > headSize || (rotaryDim & 1) != 0) {
         throw new IllegalArgumentException(
@@ -197,29 +206,50 @@ public final class Norms {
       if (invFreq.length != rotaryDim / 2) {
         throw new IllegalArgumentException("invFreq length must be rotaryDim/2");
       }
+      if (maxPositionEmbeddings <= 0) {
+        throw new IllegalArgumentException("maxPositionEmbeddings must be > 0");
+      }
       this.headSize = headSize;
       this.rotaryDim = rotaryDim;
-      int pairs = invFreq.length;
-      float[] cache = new float[maxPositionEmbeddings * rotaryDim];
-      for (int pos = 0; pos < maxPositionEmbeddings; pos++) {
-        for (int i = 0; i < pairs; i++) {
-          double freq = pos * invFreq[i];
-          cache[pos * rotaryDim + i] = (float) Math.cos(freq);
-          cache[pos * rotaryDim + pairs + i] = (float) Math.sin(freq);
-        }
-      }
-      this.cosSinCache = Tensor.of(cache, maxPositionEmbeddings, rotaryDim);
+      this.maxPositionEmbeddings = maxPositionEmbeddings;
+      this.invFreq = invFreq.clone();
+      this.attentionFactor = attentionFactor;
+      int initial = Math.min(maxPositionEmbeddings, INITIAL_CACHE_POSITIONS);
+      this.cosSinCache = buildCache(0, initial, null, this.invFreq, rotaryDim, attentionFactor);
     }
 
-    private static float[] defaultInvFreq(final int headSize, final int rotaryDim,
-                                          final float base) {
+    private static float[] buildCache(
+      final int fromPos,
+      final int toPos,
+      final float[] existing,
+      final double[] invFreq,
+      final int rotaryDim,
+      final double attentionFactor
+    ) {
+      int pairs = invFreq.length;
+      float[] cache = existing == null
+        ? new float[Math.multiplyExact(toPos, rotaryDim)]
+        : Arrays.copyOf(existing, Math.multiplyExact(toPos, rotaryDim));
+      for (int pos = fromPos; pos < toPos; pos++) {
+        int base = pos * rotaryDim;
+        for (int i = 0; i < pairs; i++) {
+          double freq = pos * invFreq[i];
+          cache[base + i] = (float) (Math.cos(freq) * attentionFactor);
+          cache[base + pairs + i] = (float) (Math.sin(freq) * attentionFactor);
+        }
+      }
+      return cache;
+    }
+
+    private static double[] defaultInvFreq(final int headSize, final int rotaryDim,
+                                           final float base) {
       if (rotaryDim != headSize) {
         throw new IllegalArgumentException("rotaryDim must equal headSize");
       }
       int half = rotaryDim / 2;
-      float[] invFreq = new float[half];
+      double[] invFreq = new double[half];
       for (int i = 0; i < half; i++) {
-        invFreq[i] = (float) (1.0 / Math.pow(base, (2.0 * i) / rotaryDim));
+        invFreq[i] = 1.0 / Math.pow(base, (2.0 * i) / rotaryDim);
       }
       return invFreq;
     }
@@ -242,6 +272,17 @@ public final class Norms {
       return new RotaryEmbedding(headSize, rotaryDim, maxPosition, base);
     }
 
+    public static RotaryEmbedding scaled(
+      final int headSize,
+      final int rotaryDim,
+      final int maxPosition,
+      final float base,
+      final double[] invFreq,
+      final double attentionFactor
+    ) {
+      return new RotaryEmbedding(headSize, rotaryDim, maxPosition, invFreq, attentionFactor);
+    }
+
     /**
      * Partial RoPE: only the first {@code partialRotaryFactor * headSize / 2} angle pairs rotate;
      * remaining pairs keep inv-freq {@code 0} (cos=1, sin=0). Gemma 4 global attention.
@@ -261,11 +302,11 @@ public final class Norms {
     ) {
       int half = headSize / 2;
       int ropeAngles = (int) (partialRotaryFactor * headSize / 2.0);
-      float[] invFreq = new float[half];
+      double[] invFreq = new double[half];
       for (int i = 0; i < ropeAngles; i++) {
-        invFreq[i] = (float) (1.0 / Math.pow(base, (2.0 * i) / headSize));
+        invFreq[i] = 1.0 / Math.pow(base, (2.0 * i) / headSize);
       }
-      return new RotaryEmbedding(headSize, headSize, maxPosition, invFreq);
+      return new RotaryEmbedding(headSize, headSize, maxPosition, invFreq, 1.0);
     }
 
     /**
@@ -287,29 +328,57 @@ public final class Norms {
       final float base
     ) {
       int pairs = rotaryDim / 2;
-      float[] invFreq = new float[pairs];
+      double[] invFreq = new double[pairs];
       for (int i = 0; i < pairs; i++) {
-        invFreq[i] = (float) (1.0 / Math.pow(base, (2.0 * i) / rotaryDim));
+        invFreq[i] = 1.0 / Math.pow(base, (2.0 * i) / rotaryDim);
       }
-      return new RotaryEmbedding(headSize, rotaryDim, maxPosition, invFreq);
+      return new RotaryEmbedding(headSize, rotaryDim, maxPosition, invFreq, 1.0);
     }
 
     public int getRotaryDim() {
       return this.rotaryDim;
     }
 
-    public void copyAngles(final int position, final float[] dest) {
-      int maxPos = this.cosSinCache.size(0);
-      if (position < 0 || position >= maxPos) {
+    private float[] ensureCacheFor(final int maxPosNeeded) {
+      if (maxPosNeeded < 0 || maxPosNeeded >= this.maxPositionEmbeddings) {
         throw new IllegalArgumentException(
-          "RoPE position %d out of range [0, %d)".formatted(position, maxPos));
+          "RoPE position %d out of range [0, %d)".formatted(
+            maxPosNeeded, this.maxPositionEmbeddings));
+      }
+      float[] current = this.cosSinCache;
+      int cachedPositions = current.length / this.rotaryDim;
+      if (maxPosNeeded < cachedPositions) {
+        return current;
+      }
+      return this.growCache(maxPosNeeded);
+    }
+
+    private synchronized float[] growCache(final int maxPosNeeded) {
+      float[] current = this.cosSinCache;
+      int cachedPositions = current.length / this.rotaryDim;
+      if (maxPosNeeded < cachedPositions) {
+        return current;
+      }
+      int target = cachedPositions;
+      while (target <= maxPosNeeded) {
+        target = Math.min(this.maxPositionEmbeddings, Math.max(target * 2, maxPosNeeded + 1));
+      }
+      float[] grown = buildCache(
+        cachedPositions, target, current, this.invFreq, this.rotaryDim, this.attentionFactor);
+      this.cosSinCache = grown;
+      return grown;
+    }
+
+    public void copyAngles(final int position, final float[] dest) {
+      if (position < 0 || position >= this.maxPositionEmbeddings) {
+        throw new IllegalArgumentException(
+          "RoPE position %d out of range [0, %d)".formatted(position, this.maxPositionEmbeddings));
       }
       if (dest.length < this.rotaryDim) {
         throw new IllegalArgumentException("angle buffer shorter than rotaryDim");
       }
-      System.arraycopy(
-        this.cosSinCache.data(), this.cosSinCache.offset() + position * this.rotaryDim,
-        dest, 0, this.rotaryDim);
+      float[] cache = this.ensureCacheFor(position);
+      System.arraycopy(cache, position * this.rotaryDim, dest, 0, this.rotaryDim);
     }
 
     /**
@@ -345,23 +414,60 @@ public final class Norms {
       int tokens = query.size(0);
       int headsQ = query.size(1);
       int headsK = key.size(1);
-      Tensor qOut = Tensor.zeros(query.shape());
-      Tensor kOut = Tensor.zeros(key.shape());
-      int maxPos = this.cosSinCache.size(0);
+      Tensor qOut = Tensor.uninitialized(query.shape());
+      Tensor kOut = Tensor.uninitialized(key.shape());
+      float[] cache = this.ensureCacheForBatch(positions, tokens);
       MatmulRuntime runtime = context != null && context.matmul() != null
         ? context.matmul()
         : MatmulRuntime.sequential();
       int cost = tokens * this.headSize * (headsQ + headsK);
       if (cost < 4096) {
-        this.rotateTokens(
-          0, tokens, positions, query, key, qOut, kOut, headsQ, headsK, maxPos);
+        this.rotateTokens(0, tokens, positions, query, key, qOut, kOut, headsQ, headsK, cache);
         return new Tensor[] {qOut, kOut};
       }
       runtime.parallelRanges(
         tokens,
         (start, end) -> this.rotateTokens(
-          start, end, positions, query, key, qOut, kOut, headsQ, headsK, maxPos));
+          start, end, positions, query, key, qOut, kOut, headsQ, headsK, cache));
       return new Tensor[] {qOut, kOut};
+    }
+
+    public Tensor forwardQuery(
+      final Tensor positions,
+      final Tensor query,
+      final Context context
+    ) {
+      int tokens = query.size(0);
+      int headsQ = query.size(1);
+      Tensor qOut = Tensor.uninitialized(query.shape());
+      float[] cache = this.ensureCacheForBatch(positions, tokens);
+      MatmulRuntime runtime = context != null && context.matmul() != null
+        ? context.matmul()
+        : MatmulRuntime.sequential();
+      int cost = tokens * this.headSize * headsQ;
+      if (cost < 4096) {
+        this.rotateQueryTokens(0, tokens, positions, query, qOut, headsQ, cache);
+        return qOut;
+      }
+      runtime.parallelRanges(
+        tokens,
+        (start, end) -> this.rotateQueryTokens(start, end, positions, query, qOut, headsQ, cache));
+      return qOut;
+    }
+
+    private float[] ensureCacheForBatch(final Tensor positions, final int tokens) {
+      int maxPos = 0;
+      for (int t = 0; t < tokens; t++) {
+        int pos = Math.round(positions.get(t));
+        if (pos < 0 || pos >= this.maxPositionEmbeddings) {
+          throw new IllegalArgumentException(
+            "RoPE position %d out of range [0, %d)".formatted(pos, this.maxPositionEmbeddings));
+        }
+        if (pos > maxPos) {
+          maxPos = pos;
+        }
+      }
+      return tokens == 0 ? this.cosSinCache : this.ensureCacheFor(maxPos);
     }
 
     private void rotateTokens(
@@ -374,40 +480,53 @@ public final class Norms {
       final Tensor kOut,
       final int headsQ,
       final int headsK,
-      final int maxPos
+      final float[] cache
     ) {
       for (int t = tokenStart; t < tokenEnd; t++) {
         int pos = Math.round(positions.get(t));
-        if (pos < 0 || pos >= maxPos) {
-          throw new IllegalArgumentException(
-            "RoPE position %d out of range [0, %d)".formatted(pos, maxPos));
-        }
-        int cBase = this.cosSinCache.offset() + pos * this.rotaryDim;
-        this.apply(query, qOut, t, headsQ, cBase);
-        this.apply(key, kOut, t, headsK, cBase);
+        int cBase = pos * this.rotaryDim;
+        this.apply(query, qOut, t, headsQ, cache, cBase);
+        this.apply(key, kOut, t, headsK, cache, cBase);
+      }
+    }
+
+    private void rotateQueryTokens(
+      final int tokenStart,
+      final int tokenEnd,
+      final Tensor positions,
+      final Tensor query,
+      final Tensor qOut,
+      final int headsQ,
+      final float[] cache
+    ) {
+      for (int t = tokenStart; t < tokenEnd; t++) {
+        int pos = Math.round(positions.get(t));
+        this.apply(query, qOut, t, headsQ, cache, pos * this.rotaryDim);
       }
     }
 
     /**
      * Applies the cos/sin pair at {@code cBase} to every head of one token.
      */
-    private void apply(final Tensor in, final Tensor out, final int token, final int heads,
-                       final int cBase) {
+    private void apply(
+      final Tensor in,
+      final Tensor out,
+      final int token,
+      final int heads,
+      final float[] cache,
+      final int cBase
+    ) {
       int pairs = this.rotaryDim / 2;
+      float[] inData = in.data();
+      float[] outData = out.data();
+      int inOff = in.offset();
+      int tail = this.headSize - this.rotaryDim;
       for (int h = 0; h < heads; h++) {
-        int base = in.offset() + (token * heads + h) * this.headSize;
+        int base = inOff + (token * heads + h) * this.headSize;
         int oBase = (token * heads + h) * this.headSize;
-        for (int i = 0; i < pairs; i++) {
-          float x1 = in.data()[base + i];
-          float x2 = in.data()[base + pairs + i];
-          float cos = this.cosSinCache.data()[cBase + i];
-          float sin = this.cosSinCache.data()[cBase + pairs + i];
-          out.data()[oBase + i] = x1 * cos - x2 * sin;
-          out.data()[oBase + pairs + i] = x2 * cos + x1 * sin;
-        }
-        if (this.headSize - this.rotaryDim >= 0) {
-          System.arraycopy(in.data(), base + this.rotaryDim, out.data(), oBase + this.rotaryDim,
-            this.headSize - this.rotaryDim);
+        VectorMath.ropePair(inData, base, cache, cBase, outData, oBase, pairs);
+        if (tail > 0) {
+          System.arraycopy(inData, base + this.rotaryDim, outData, oBase + this.rotaryDim, tail);
         }
       }
     }
@@ -433,6 +552,21 @@ public final class Norms {
         return this.byKey.computeIfAbsent(
           headSize + ":" + rotaryDim + ":" + maxPosition + ":" + base,
           k -> RotaryEmbedding.of(headSize, rotaryDim, maxPosition, base));
+      }
+
+      public RotaryEmbedding getScaled(
+        final String key,
+        final int headSize,
+        final int rotaryDim,
+        final int maxPosition,
+        final float base,
+        final double[] invFreq,
+        final double attentionFactor
+      ) {
+        return this.byKey.computeIfAbsent(
+          key,
+          k -> RotaryEmbedding.scaled(
+            headSize, rotaryDim, maxPosition, base, invFreq, attentionFactor));
       }
 
       /**

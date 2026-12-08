@@ -84,7 +84,7 @@ public final class SafetensorsReader implements AutoCloseable {
     if (size < 8) {
       throw new IOException("safetensors header truncated: " + label);
     }
-    long headerLen = Integer.toUnsignedLong(map.getInt(0));
+    long headerLen = map.getLong(0);
     requireHeaderFits(headerLen, size, limits, label);
     byte[] headerBytes = new byte[(int) headerLen];
     map.position(8);
@@ -104,7 +104,7 @@ public final class SafetensorsReader implements AutoCloseable {
     }
     ByteBuffer prefix = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
     ChannelBytes.readFully(channel, 0, prefix);
-    long headerLen = Integer.toUnsignedLong(prefix.getInt(0));
+    long headerLen = prefix.getLong(0);
     requireHeaderFits(headerLen, size, limits, label);
     ByteBuffer header = ByteBuffer.allocate((int) headerLen);
     ChannelBytes.readFully(channel, 8, header);
@@ -117,7 +117,7 @@ public final class SafetensorsReader implements AutoCloseable {
     final ResourceLimits limits,
     final String label
   ) throws IOException {
-    if (headerLen > limits.maxSafetensorsHeaderBytes()) {
+    if (headerLen < 0L || headerLen > limits.maxSafetensorsHeaderBytes()) {
       throw new IOException(
         "safetensors header length " + headerLen + " exceeds maxSafetensorsHeaderBytes ("
           + limits.maxSafetensorsHeaderBytes() + ")");
@@ -227,24 +227,42 @@ public final class SafetensorsReader implements AutoCloseable {
     switch (info.dtype) {
       case "F32" -> buf.asFloatBuffer().get(data);
       case "F16" -> {
-        short[] tmp = new short[numel];
-        buf.asShortBuffer().get(tmp);
-        for (int i = 0; i < numel; i++) {
-          data[i] = Float.float16ToFloat(tmp[i]);
+        var shorts = buf.asShortBuffer();
+        short[] chunk = new short[Math.min(numel, 8192)];
+        int pos = 0;
+        while (pos < numel) {
+          int take = Math.min(chunk.length, numel - pos);
+          shorts.get(chunk, 0, take);
+          for (int i = 0; i < take; i++) {
+            data[pos + i] = Float.float16ToFloat(chunk[i]);
+          }
+          pos += take;
         }
       }
       case "BF16" -> {
-        short[] tmp = new short[numel];
-        buf.asShortBuffer().get(tmp);
-        for (int i = 0; i < numel; i++) {
-          data[i] = bfloat16ToFloat(tmp[i] & 0xFFFF);
+        var shorts = buf.asShortBuffer();
+        short[] chunk = new short[Math.min(numel, 8192)];
+        int pos = 0;
+        while (pos < numel) {
+          int take = Math.min(chunk.length, numel - pos);
+          shorts.get(chunk, 0, take);
+          for (int i = 0; i < take; i++) {
+            data[pos + i] = bfloat16ToFloat(chunk[i] & 0xFFFF);
+          }
+          pos += take;
         }
       }
       case "F64" -> {
-        double[] tmp = new double[numel];
-        buf.asDoubleBuffer().get(tmp);
-        for (int i = 0; i < numel; i++) {
-          data[i] = (float) tmp[i];
+        var doubles = buf.asDoubleBuffer();
+        double[] chunk = new double[Math.min(numel, 4096)];
+        int pos = 0;
+        while (pos < numel) {
+          int take = Math.min(chunk.length, numel - pos);
+          doubles.get(chunk, 0, take);
+          for (int i = 0; i < take; i++) {
+            data[pos + i] = (float) chunk[i];
+          }
+          pos += take;
         }
       }
       default ->

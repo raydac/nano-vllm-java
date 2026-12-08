@@ -40,6 +40,7 @@ import com.igormaznitsa.nanollvm.layers.VocabParallelEmbedding.ParallelLMHead;
 import com.igormaznitsa.nanollvm.llm.Config;
 import com.igormaznitsa.nanollvm.tensor.Ops;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
+import com.igormaznitsa.nanollvm.tensor.VectorMath;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -98,7 +99,7 @@ public record Qwen35ForCausalLM(Qwen35Model model, ParallelLMHead lmHead) implem
       : new Qwen35Mlp(
       new Linear.Merged(weights.require(mlp(layerIndex) + GATE_UP_PROJ_WEIGHT)),
       new Linear.Row(weights.require(mlp(layerIndex) + DOWN_PROJ_WEIGHT)),
-        null,
+      null,
       null);
     boolean onePlusWeight = !gguf;
     String inputName = gguf ? prefix + "attn_norm.weight" : prefix + INPUT_LAYERNORM;
@@ -303,18 +304,18 @@ public record Qwen35ForCausalLM(Qwen35Model model, ParallelLMHead lmHead) implem
       int tokens = hiddenStates.size(0);
       int width = this.numHeads * this.headDim;
       Tensor projected = this.qProj.forward(hiddenStates, context);
-      float[] query = new float[tokens * width];
-      float[] gate = new float[tokens * width];
-      this.splitQueryGate(projected, tokens, width, query, gate);
+      Tensor queryTensor = Tensor.uninitialized(tokens, this.numHeads, this.headDim);
+      Tensor gateTensor = Tensor.uninitialized(tokens, width);
+      this.splitQueryGate(projected, tokens, width, queryTensor.data(), gateTensor.data());
 
-      Tensor q = this.qNorm.forward(Tensor.of(query, tokens, this.numHeads, this.headDim));
+      Tensor q = this.qNorm.forward(queryTensor);
       Tensor k = this.kNorm.forward(this.kProj.forward(hiddenStates, context)
         .reshape(tokens, this.numKvHeads, this.headDim));
       Tensor v = this.vProj.forward(hiddenStates, context)
         .reshape(tokens, this.numKvHeads, this.headDim);
       Tensor[] rotated = this.rotary.forward(positions, q, k, context);
       Tensor attended = this.attn.forward(rotated[0], rotated[1], v, context);
-      this.applyGate(attended, gate);
+      this.applyGate(attended, gateTensor.data());
       return this.oProj.forward(attended.reshape(tokens, width), context);
     }
 
@@ -349,10 +350,7 @@ public record Qwen35ForCausalLM(Qwen35Model model, ParallelLMHead lmHead) implem
     private void applyGate(final Tensor attended, final float[] gate) {
       float[] data = attended.data();
       int off = attended.offset();
-      for (int i = 0; i < gate.length; i++) {
-        float g = gate[i];
-        data[off + i] *= (float) (1.0 / (1.0 + Math.exp(-g)));
-      }
+      VectorMath.sigmoidMul(data, off, gate, 0, data, off, gate.length);
     }
   }
 

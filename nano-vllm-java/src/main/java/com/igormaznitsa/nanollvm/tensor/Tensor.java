@@ -73,7 +73,7 @@ public final class Tensor {
    *
    * @param shape axis lengths; must be non-empty and non-negative; {@code numel} is their product
    * @return a tensor owning a zero-filled {@code float[numel]} buffer at offset {@code 0}.
-   *         A zero-length tensor shares one empty array.
+   * A zero-length tensor shares one empty array.
    * @throws IllegalArgumentException if {@code shape} is empty or contains a negative dimension
    * @throws ArithmeticException      if the product of dimensions overflows {@code int}
    */
@@ -82,7 +82,17 @@ public final class Tensor {
     int n = numel(s);
     ActivationWorkspace workspace = ActivationWorkspace.current();
     if (workspace != null && n >= ActivationWorkspace.MIN_LENGTH) {
-      return workspace.allocate(s, n);
+      return workspace.allocate(s, n, true);
+    }
+    return new Tensor(EmptyArrays.floats(n), s, 0, n, null);
+  }
+
+  public static Tensor uninitialized(int... shape) {
+    int[] s = requireShape(shape);
+    int n = numel(s);
+    ActivationWorkspace workspace = ActivationWorkspace.current();
+    if (workspace != null && n >= ActivationWorkspace.MIN_LENGTH) {
+      return workspace.allocate(s, n, false);
     }
     return new Tensor(EmptyArrays.floats(n), s, 0, n, null);
   }

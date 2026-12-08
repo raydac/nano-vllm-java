@@ -132,8 +132,13 @@ public final class GemmaQat {
         "scaleCols %d does not divide unpacked width %d".formatted(scaleCols, cols));
     }
     int block = cols / scaleCols;
-    for (int i = 0; i < cols; i++) {
-      dst[i] *= scales[scaleOffset + i / block];
+    int pos = 0;
+    for (int s = 0; s < scaleCols; s++) {
+      float scale = scales[scaleOffset + s];
+      int end = pos + block;
+      for (; pos < end; pos++) {
+        dst[pos] *= scale;
+      }
     }
   }
 }

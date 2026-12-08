@@ -44,9 +44,9 @@ public final class Yolo26Loader {
   }
 
   public static Yolo26Model load(
-      final Path onnxFile,
-      final YoloTask task,
-      final LlmListener io
+    final Path onnxFile,
+    final YoloTask task,
+    final LlmListener io
   ) throws IOException {
     Path file = requireNonNull(onnxFile, "onnxFile").toAbsolutePath().normalize();
     requireNonNull(task, "task");
@@ -116,7 +116,7 @@ public final class Yolo26Loader {
   }
 
   public static Path resolveOnnx(final Path path, final boolean requireYoloName)
-      throws IOException {
+    throws IOException {
     Path file = requireNonNull(path, "path").toAbsolutePath().normalize();
     if (Files.isRegularFile(file)) {
       return file;
@@ -127,7 +127,7 @@ public final class Yolo26Loader {
     try (Stream<Path> stream = Files.list(file)) {
       List<Path> onnx = stream
         .filter(Files::isRegularFile)
-          .filter(candidate -> isOnnx(candidate, requireYoloName))
+        .filter(candidate -> isOnnx(candidate, requireYoloName))
         .sorted()
         .toList();
       if (onnx.size() == 1) {
@@ -135,7 +135,7 @@ public final class Yolo26Loader {
       }
       if (!requireYoloName && onnx.size() > 1) {
         throw new ModelLoadException(
-            "folder has " + onnx.size() + " ONNX files; point open() at one file: " + file);
+          "folder has " + onnx.size() + " ONNX files; point open() at one file: " + file);
       }
     }
     return null;

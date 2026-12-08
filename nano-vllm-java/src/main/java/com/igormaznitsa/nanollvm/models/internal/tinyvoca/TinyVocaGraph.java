@@ -6,9 +6,11 @@ import com.igormaznitsa.nanollvm.internal.Context;
 import com.igormaznitsa.nanollvm.layers.Conv1d;
 import com.igormaznitsa.nanollvm.layers.Linear;
 import com.igormaznitsa.nanollvm.layers.Norms;
+import com.igormaznitsa.nanollvm.layers.ScaledDotProductAttention;
 import com.igormaznitsa.nanollvm.llm.TinyVocaSpec;
 import com.igormaznitsa.nanollvm.tensor.MatmulRuntime;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
+import com.igormaznitsa.nanollvm.tensor.VectorMath;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -395,9 +397,7 @@ public final class TinyVocaGraph {
   }
 
   private static void add(final float[] into, final float[] extra) {
-    for (int i = 0; i < into.length; i++) {
-      into[i] += extra[i];
-    }
+    VectorMath.add(into, 0, extra, 0, into, 0, into.length);
   }
 
   private static float[] gaussian(final int count, final Random random) {
@@ -449,7 +449,8 @@ public final class TinyVocaGraph {
     final int size,
     final int hop,
     final int frames,
-    final Cepstrum cepstrum
+    final Cepstrum cepstrum,
+    final MatmulRuntime runtime
   ) {
     int half = size / 2;
     double[] window = new double[size];
@@ -463,41 +464,51 @@ public final class TinyVocaGraph {
       cos[k] = Math.cos(angle);
       sin[k] = Math.sin(angle);
     }
-    double[] re = new double[size];
-    double[] im = new double[size];
-    double[] cr = new double[size];
-    double[] ci = new double[size];
+    double[][] frameOutputs = new double[frames][];
+    runtime.parallelRanges(frames, (start, end) -> {
+      double[] im = new double[size];
+      double[] cr = new double[size];
+      double[] ci = new double[size];
+      for (int frame = start; frame < end; frame++) {
+        double[] re = new double[size];
+        int first = frame * hop - half;
+        for (int n = 0; n < size; n++) {
+          int at = first + n;
+          re[n] = at >= 0 && at < source.length ? source[at] * window[n] : 0.0;
+          im[n] = 0.0;
+        }
+        fft(re, im, cos, sin);
+        Arrays.fill(cr, 0.0);
+        Arrays.fill(ci, 0.0);
+        cepstrum.place(frame, cr);
+        fft(cr, ci, cos, sin);
+        for (int k = 0; k <= half; k++) {
+          double gain = Math.exp(Math.clamp(cr[k], -14.0, 6.0));
+          double gainCos = gain * Math.cos(ci[k]);
+          double gainSin = gain * Math.sin(ci[k]);
+          double left = re[k];
+          double right = im[k];
+          re[k] = left * gainCos - right * gainSin;
+          im[k] = -(left * gainSin + right * gainCos);
+          if (k > 0 && k < half) {
+            re[size - k] = re[k];
+            im[size - k] = -im[k];
+          }
+        }
+        fft(re, im, cos, sin);
+        frameOutputs[frame] = re;
+      }
+    });
     double[] sum = new double[frames * hop + size];
     double[] weight = new double[sum.length];
+    double invSize = 1.0 / size;
     for (int frame = 0; frame < frames; frame++) {
-      int first = frame * hop - half;
+      double[] re = frameOutputs[frame];
+      int base = frame * hop;
       for (int n = 0; n < size; n++) {
-        int at = first + n;
-        re[n] = at >= 0 && at < source.length ? source[at] * window[n] : 0.0;
-        im[n] = 0.0;
-      }
-      fft(re, im, cos, sin);
-      Arrays.fill(cr, 0.0);
-      Arrays.fill(ci, 0.0);
-      cepstrum.place(frame, cr);
-      fft(cr, ci, cos, sin);
-      for (int k = 0; k <= half; k++) {
-        double gain = Math.exp(Math.clamp(cr[k], -14.0, 6.0));
-        double gainCos = gain * Math.cos(ci[k]);
-        double gainSin = gain * Math.sin(ci[k]);
-        double left = re[k];
-        double right = im[k];
-        re[k] = left * gainCos - right * gainSin;
-        im[k] = -(left * gainSin + right * gainCos);
-        if (k > 0 && k < half) {
-          re[size - k] = re[k];
-          im[size - k] = -im[k];
-        }
-      }
-      fft(re, im, cos, sin);
-      for (int n = 0; n < size; n++) {
-        sum[frame * hop + n] += re[n] / size * window[n];
-        weight[frame * hop + n] += window[n] * window[n];
+        double w = window[n];
+        sum[base + n] += re[n] * invSize * w;
+        weight[base + n] += w * w;
       }
     }
     float[] out = new float[source.length];
@@ -528,9 +539,10 @@ public final class TinyVocaGraph {
     }
     for (int span = 2; span <= size; span *= 2) {
       int half = span / 2;
+      int step = size / span;
       for (int k = 0; k < half; k++) {
-        double turnCos = cos[k * size / span];
-        double turnSin = sin[k * size / span];
+        double turnCos = cos[k * step];
+        double turnSin = sin[k * step];
         for (int a = k; a < size; a += span) {
           int b = a + half;
           double x = re[b] * turnCos - im[b] * turnSin;
@@ -737,18 +749,22 @@ public final class TinyVocaGraph {
     float[] noise = apply(this.noise, acoustic, frames, channels, context);
     int harmonicSteps = this.spec.hop() / this.spec.synthHop();
     int noiseSteps = this.spec.hop() / this.spec.noiseHop();
+    MatmulRuntime runtime =
+      context.matmul() == null ? MatmulRuntime.sequential() : context.matmul();
     float[] voiced = filtered(
       pulseTrain(f0, this.spec.hop(), this.spec.sampleRate(), this.spec.harmonicLimit()),
       this.spec.synthFft(),
       this.spec.synthHop(),
       harmonicSteps * frames + 3,
-      (frame, cepstrum) -> placeHarmonic(harmonic, frames, harmonicSteps, frame, cepstrum));
+      (frame, cepstrum) -> placeHarmonic(harmonic, frames, harmonicSteps, frame, cepstrum),
+      runtime);
     float[] breath = filtered(
       gaussian(samples, random),
       this.spec.noiseFft(),
       this.spec.noiseHop(),
       noiseSteps * frames + 3,
-      (frame, cepstrum) -> placeNoise(noise, frames, noiseSteps, frame, cepstrum));
+      (frame, cepstrum) -> placeNoise(noise, frames, noiseSteps, frame, cepstrum),
+      runtime);
     add(voiced, breath);
     return voiced;
   }
@@ -891,67 +907,38 @@ public final class TinyVocaGraph {
       float[] qkv = apply(this.qkv, rows, count, channels, context);
       int width = channels / heads;
       float scale = (float) (1.0 / Math.sqrt(width));
-      float[] mixed = new float[count * channels];
-      float[] queries = new float[count * width];
-      float[] keys = new float[count * width];
-      float[] values = new float[width * count];
-      float[] share = new float[count * count];
-      for (int head = 0; head < heads; head++) {
-        for (int t = 0; t < count; t++) {
-          int queryAt = t * 3 * channels + head * width;
-          int keyAt = queryAt + channels;
-          int valueAt = keyAt + channels;
-          int row = t * width;
+      float[] queries = new float[count * channels];
+      float[] keys = new float[count * channels];
+      float[] values = new float[count * channels];
+      for (int t = 0; t < count; t++) {
+        double[] angles = turn[t];
+        int qBase = t * 3 * channels;
+        int kBase = qBase + channels;
+        int vBase = kBase + channels;
+        int rowBase = t * channels;
+        System.arraycopy(qkv, vBase, values, rowBase, channels);
+        for (int head = 0; head < heads; head++) {
+          int hOff = head * width;
+          int qAt = qBase + hOff;
+          int kAt = kBase + hOff;
+          int dst = rowBase + hOff;
           for (int i = 0; i < width; i += 2) {
-            double cos = turn[t][i];
-            double sin = turn[t][i + 1];
-            queries[row + i] = (float) (qkv[queryAt + i] * cos - qkv[queryAt + i + 1] * sin);
-            queries[row + i + 1] = (float) (qkv[queryAt + i] * sin + qkv[queryAt + i + 1] * cos);
-            keys[row + i] = (float) (qkv[keyAt + i] * cos - qkv[keyAt + i + 1] * sin);
-            keys[row + i + 1] = (float) (qkv[keyAt + i] * sin + qkv[keyAt + i + 1] * cos);
-          }
-          for (int i = 0; i < width; i++) {
-            values[i * count + t] = qkv[valueAt + i];
-          }
-        }
-        for (int t = 0; t < count; t++) {
-          int row = t * count;
-          float top = Float.NEGATIVE_INFINITY;
-          for (int j = 0; j < count; j++) {
-            float dot = 0f;
-            int queryRow = t * width;
-            int keyRow = j * width;
-            for (int i = 0; i < width; i++) {
-              dot += queries[queryRow + i] * keys[keyRow + i];
-            }
-            share[row + j] = dot;
-            if (dot > top) {
-              top = dot;
-            }
-          }
-          float total = 0f;
-          for (int j = 0; j < count; j++) {
-            float score = (float) Math.exp((share[row + j] - top) * scale);
-            share[row + j] = score;
-            total += score;
-          }
-          float inverse = 1f / total;
-          for (int j = 0; j < count; j++) {
-            share[row + j] *= inverse;
-          }
-        }
-        for (int t = 0; t < count; t++) {
-          int dest = t * channels + head * width;
-          for (int i = 0; i < width; i++) {
-            float sum = 0f;
-            for (int j = 0; j < count; j++) {
-              sum += share[t * count + j] * values[i * count + j];
-            }
-            mixed[dest + i] = sum;
+            double cos = angles[i];
+            double sin = angles[i + 1];
+            queries[dst + i] = (float) (qkv[qAt + i] * cos - qkv[qAt + i + 1] * sin);
+            queries[dst + i + 1] = (float) (qkv[qAt + i] * sin + qkv[qAt + i + 1] * cos);
+            keys[dst + i] = (float) (qkv[kAt + i] * cos - qkv[kAt + i + 1] * sin);
+            keys[dst + i + 1] = (float) (qkv[kAt + i] * sin + qkv[kAt + i + 1] * cos);
           }
         }
       }
-      return apply(this.out, mixed, count, channels, context);
+      ScaledDotProductAttention sdpa = new ScaledDotProductAttention(heads, width, scale, false);
+      Tensor mixed = sdpa.forward(
+        Tensor.of(queries, count, channels),
+        Tensor.of(keys, count, channels),
+        Tensor.of(values, count, channels),
+        context);
+      return this.out.forward(mixed, context).toFloatArray();
     }
   }
 }

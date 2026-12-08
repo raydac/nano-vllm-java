@@ -94,6 +94,37 @@ final class RealDft {
     final float[] aRe,
     final float[] aIm
   ) {
+    this.powerSpectrumBins(
+      pcm, origin, window, power, powerOff, this.half, scratchRe, scratchIm, aRe, aIm);
+  }
+
+  void powerSpectrumFull(
+    final float[] pcm,
+    final int origin,
+    final float[] window,
+    final float[] power,
+    final int powerOff,
+    final float[] scratchRe,
+    final float[] scratchIm,
+    final float[] aRe,
+    final float[] aIm
+  ) {
+    this.powerSpectrumBins(
+      pcm, origin, window, power, powerOff, this.half + 1, scratchRe, scratchIm, aRe, aIm);
+  }
+
+  private void powerSpectrumBins(
+    final float[] pcm,
+    final int origin,
+    final float[] window,
+    final float[] power,
+    final int powerOff,
+    final int bins,
+    final float[] scratchRe,
+    final float[] scratchIm,
+    final float[] aRe,
+    final float[] aIm
+  ) {
     int m = this.fftSize;
     for (int i = 0; i < m; i++) {
       aRe[i] = 0f;
@@ -114,7 +145,7 @@ final class RealDft {
       scratchIm[i] = ar * ki + ai * kr;
     }
     this.ifftInPlace(scratchRe, scratchIm);
-    for (int k = 0; k < this.half; k++) {
+    for (int k = 0; k < bins; k++) {
       float re = scratchRe[k] * this.chirpRe[k] - scratchIm[k] * this.chirpIm[k];
       float im = scratchRe[k] * this.chirpIm[k] + scratchIm[k] * this.chirpRe[k];
       power[powerOff + k] = re * re + im * im;

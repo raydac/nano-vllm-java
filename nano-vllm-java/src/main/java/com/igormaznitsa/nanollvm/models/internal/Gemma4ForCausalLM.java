@@ -172,11 +172,9 @@ public record Gemma4ForCausalLM(Gemma4Model model, ParallelLMHead lmHead, float 
       Tensor k;
       Tensor v;
       if (this.kvShared) {
-        Tensor[] rotated = this.rotaryEmb.forward(
-          positions, q, Tensor.zeros(q.size(0), this.numKvHeads, this.headDim), context);
-        q = rotated[0];
-        k = Tensor.zeros(q.size(0), this.numKvHeads, this.headDim);
-        v = Tensor.zeros(q.size(0), this.numKvHeads, this.headDim);
+        q = this.rotaryEmb.forwardQuery(positions, q, context);
+        k = null;
+        v = null;
       } else {
         k = this.kNorm.forward(this.reshapeHeads(
           this.kProj.forward(hiddenStates, context), this.numKvHeads));
@@ -223,7 +221,8 @@ public record Gemma4ForCausalLM(Gemma4Model model, ParallelLMHead lmHead, float 
 
     Tensor forward(final Tensor x, final Context context) {
       return this.downProj.forward(
-        Ops.mul(Ops.gelu(this.gateProj.forward(x, context)), this.upProj.forward(x, context)),
+        Ops.geluPytorchTanhAndMul(
+          this.gateProj.forward(x, context), this.upProj.forward(x, context)),
         context);
     }
   }
@@ -294,7 +293,7 @@ public record Gemma4ForCausalLM(Gemma4Model model, ParallelLMHead lmHead, float 
         this.postFeedforwardLayernorm.forward(
           this.mlp.forward(this.preFeedforwardLayernorm.forward(hidden), context)));
       Tensor gated =
-        Ops.mul(Ops.gelu(this.perLayerInputGate.forward(hidden, context)), perLayerInput);
+        Ops.geluPytorchTanhAndMul(this.perLayerInputGate.forward(hidden, context), perLayerInput);
       hidden = Ops.add(hidden, this.postPerLayerInputNorm.forward(
         this.perLayerProjection.forward(gated, context)));
       return Ops.scale(hidden, this.layerScalar);

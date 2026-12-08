@@ -29,15 +29,19 @@ public final class WeightBag {
       Object value = entry.getValue();
       if (!(value instanceof Tensor)
         && !(value instanceof PackedWeight)
-        && !(value instanceof GemmaQatWeight)) {
+        && !(value instanceof GemmaQatWeight)
+        && !(value instanceof BitNetWeight)) {
         throw new IllegalArgumentException(
-          "weight '" + entry.getKey() + "' must be Tensor, PackedWeight, or GemmaQatWeight");
+          "weight '" + entry.getKey()
+            + "' must be Tensor, PackedWeight, GemmaQatWeight, or BitNetWeight");
       }
     }
   }
 
   private static boolean isPackedValue(final Object value) {
-    return value instanceof PackedWeight || value instanceof GemmaQatWeight;
+    return value instanceof PackedWeight
+      || value instanceof GemmaQatWeight
+      || value instanceof BitNetWeight;
   }
 
   public Optional<ConvLayout> convLayout(final String weightName) {
@@ -57,7 +61,23 @@ public final class WeightBag {
     if (weight instanceof PackedWeight packed) {
       return packed.materialize();
     }
+    if (weight instanceof BitNetWeight bitnet) {
+      return bitnet.materialize();
+    }
     return ((GemmaQatWeight) weight).materialize();
+  }
+
+  public Optional<BitNetWeight> findBitNet(final String name) {
+    Object weight = this.byName.get(name);
+    return weight instanceof BitNetWeight bitnet ? Optional.of(bitnet) : Optional.empty();
+  }
+
+  public BitNetWeight requireBitNet(final String name) {
+    Object weight = this.requireRaw(name);
+    if (weight instanceof BitNetWeight bitnet) {
+      return bitnet;
+    }
+    throw new IllegalArgumentException("weight is not packed BitNet: " + name);
   }
 
   public PackedWeight requirePacked(final String name) {
@@ -92,6 +112,9 @@ public final class WeightBag {
     if (weight instanceof GemmaQatWeight qat) {
       return Optional.of(qat.materialize());
     }
+    if (weight instanceof BitNetWeight bitnet) {
+      return Optional.of(bitnet.materialize());
+    }
     return Optional.empty();
   }
 
@@ -106,7 +129,7 @@ public final class WeightBag {
 
   public boolean isPacked(final String name) {
     Object weight = this.byName.get(name);
-    return weight instanceof PackedWeight || weight instanceof GemmaQatWeight;
+    return isPackedValue(weight);
   }
 
   public boolean hasPacked() {
@@ -168,6 +191,12 @@ public final class WeightBag {
           packed.releasePackedBytes();
         }
         dense.put(entry.getKey(), tensor);
+      } else if (value instanceof BitNetWeight bitnet) {
+        Tensor tensor = bitnet.materialize();
+        if (releasePackedBytes) {
+          bitnet.releasePackedBytes();
+        }
+        dense.put(entry.getKey(), tensor);
       } else {
         dense.put(entry.getKey(), value);
       }
@@ -196,5 +225,9 @@ public final class WeightBag {
       .filter(GemmaQatWeight.class::isInstance)
       .map(GemmaQatWeight.class::cast)
       .forEach(GemmaQatWeight::releasePackedBytes);
+    this.byName.values().stream()
+      .filter(BitNetWeight.class::isInstance)
+      .map(BitNetWeight.class::cast)
+      .forEach(BitNetWeight::releasePackedBytes);
   }
 }

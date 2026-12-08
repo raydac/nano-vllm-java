@@ -6,6 +6,7 @@ import com.igormaznitsa.nanollvm.engine.ConvStateArena;
 import com.igormaznitsa.nanollvm.internal.Context;
 import com.igormaznitsa.nanollvm.models.internal.PackedWeight;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
+import com.igormaznitsa.nanollvm.tensor.VectorMath;
 
 /**
  * Gated short convolution: {@code in_proj → B,C,x → conv1d(B*x) → C*y → out_proj}.
@@ -22,7 +23,7 @@ public final class ShortConv {
 
   private final Linear.Row inProj;
   private final Linear.Row outProj;
-  private final float[] kernel;
+  private final float[] kernelT;
   private final int hiddenSize;
   private final int kernelSize;
   private final int layerIndex;
@@ -85,7 +86,13 @@ public final class ShortConv {
     if (this.kernelSize < 2) {
       throw new IllegalArgumentException("shortconv kernel size must be >= 2");
     }
-    this.kernel = convWeight.toFloatArray();
+    float[] rawKernel = convWeight.toFloatArray();
+    this.kernelT = new float[this.kernelSize * this.hiddenSize];
+    for (int h = 0; h < this.hiddenSize; h++) {
+      for (int k = 0; k < this.kernelSize; k++) {
+        this.kernelT[k * this.hiddenSize + h] = rawKernel[h * this.kernelSize + k];
+      }
+    }
     this.layerIndex = layerIndex;
   }
 
@@ -111,39 +118,36 @@ public final class ShortConv {
 
     float[] pd = projected.data();
     int pOff = projected.offset();
-    float[] bx = new float[tokens * this.hiddenSize];
-    float[] gateC = new float[tokens * this.hiddenSize];
+    Tensor bxTensor = Tensor.uninitialized(tokens, this.hiddenSize);
+    Tensor gateCTensor = Tensor.uninitialized(tokens, this.hiddenSize);
+    float[] bx = bxTensor.data();
+    float[] gateC = gateCTensor.data();
     for (int t = 0; t < tokens; t++) {
       int base = pOff + t * width;
       int row = t * this.hiddenSize;
-      for (int h = 0; h < this.hiddenSize; h++) {
-        float b = pd[base + h];
-        gateC[row + h] = pd[base + this.hiddenSize + h];
-        float x = pd[base + 2 * this.hiddenSize + h];
-        bx[row + h] = b * x;
-      }
+      VectorMath.mul(pd, base, pd, base + 2 * this.hiddenSize, bx, row, this.hiddenSize);
+      System.arraycopy(pd, base + this.hiddenSize, gateC, row, this.hiddenSize);
     }
 
-    float[] convOut = this.causalConv(bx, tokens, ctx);
-    for (int i = 0; i < convOut.length; i++) {
-      convOut[i] *= gateC[i];
-    }
-    return this.outProj.forward(Tensor.of(convOut, tokens, this.hiddenSize), ctx);
+    Tensor convOut = this.causalConv(bx, tokens, ctx);
+    VectorMath.mul(convOut.data(), 0, gateC, 0, convOut.data(), 0, convOut.numel());
+    return this.outProj.forward(convOut, ctx);
   }
 
   /**
    * Causal depthwise conv of {@code B*x}. Prefill writes trailing window into the arena;
    * decode reads/updates one token. No arena → stateless range conv.
    */
-  private float[] causalConv(final float[] bx, final int tokens, final Context ctx) {
+  private Tensor causalConv(final float[] bx, final int tokens, final Context ctx) {
     ConvStateArena arena = ctx.convCache();
     int[] seqIds = ctx.seqIds();
     int stateLen = this.kernelSize - 1;
-    float[] out = new float[tokens * this.hiddenSize];
+    Tensor outTensor = Tensor.uninitialized(tokens, this.hiddenSize);
+    float[] out = outTensor.data();
 
     if (arena == null || seqIds == null) {
       this.prefillRange(bx, 0, tokens, out, null, stateLen);
-      return out;
+      return outTensor;
     }
 
     if (ctx.isPrefill()) {
@@ -158,14 +162,14 @@ public final class ShortConv {
         float[] state = arena.state(seqId, this.layerIndex);
         this.prefillRange(bx, start, end, out, state, stateLen);
       }
-      return out;
+      return outTensor;
     }
 
     for (int t = 0; t < tokens; t++) {
       float[] state = arena.state(seqIds[t], this.layerIndex);
       this.decodeStep(bx, t, out, state, stateLen);
     }
-    return out;
+    return outTensor;
   }
 
   /**
@@ -187,12 +191,10 @@ public final class ShortConv {
       System.arraycopy(stateOut, 0, window, 0,
         Math.min(stateOut.length, stateLen * this.hiddenSize));
     }
-    for (int t = 0; t < seqTokens; t++) {
-      System.arraycopy(
-        bx, (start + t) * this.hiddenSize,
-        window, (stateLen + t) * this.hiddenSize,
-        this.hiddenSize);
-    }
+    System.arraycopy(
+      bx, start * this.hiddenSize,
+      window, stateLen * this.hiddenSize,
+      seqTokens * this.hiddenSize);
     for (int t = 0; t < seqTokens; t++) {
       this.convAt(window, stateLen + t, out, (start + t) * this.hiddenSize);
     }
@@ -205,7 +207,7 @@ public final class ShortConv {
   }
 
   /**
-   * One decode token: pad with arena state, conv, then shift the window back into {@code state}.
+   * One decode token: convolve arena state + current sample directly and shift state in place.
    */
   private void decodeStep(
     final float[] bx,
@@ -214,12 +216,20 @@ public final class ShortConv {
     final float[] state,
     final int stateLen
   ) {
-    float[] window = new float[(stateLen + 1) * this.hiddenSize];
-    System.arraycopy(state, 0, window, 0, state.length);
-    System.arraycopy(bx, tokenIndex * this.hiddenSize, window, stateLen * this.hiddenSize,
-      this.hiddenSize);
-    this.convAt(window, stateLen, out, tokenIndex * this.hiddenSize);
-    System.arraycopy(window, this.hiddenSize, state, 0, stateLen * this.hiddenSize);
+    int h = this.hiddenSize;
+    int outBase = tokenIndex * h;
+    int bxBase = tokenIndex * h;
+    VectorMath.mul(bx, bxBase, this.kernelT, stateLen * h, out, outBase, h);
+    for (int k = 0; k < stateLen; k++) {
+      int kOff = k * h;
+      for (int i = 0; i < h; i++) {
+        out[outBase + i] += state[kOff + i] * this.kernelT[kOff + i];
+      }
+    }
+    if (stateLen > 1) {
+      System.arraycopy(state, h, state, 0, (stateLen - 1) * h);
+    }
+    System.arraycopy(bx, bxBase, state, (stateLen - 1) * h, h);
   }
 
   /**
@@ -231,14 +241,15 @@ public final class ShortConv {
     final float[] out,
     final int outBase
   ) {
+    int h = this.hiddenSize;
     int start = endIndexInclusive - this.kernelSize + 1;
-    for (int h = 0; h < this.hiddenSize; h++) {
-      float sum = 0f;
-      for (int k = 0; k < this.kernelSize; k++) {
-        int t = start + k;
-        sum += window[t * this.hiddenSize + h] * this.kernel[h * this.kernelSize + k];
+    VectorMath.mul(window, start * h, this.kernelT, 0, out, outBase, h);
+    for (int k = 1; k < this.kernelSize; k++) {
+      int wOff = (start + k) * h;
+      int kOff = k * h;
+      for (int i = 0; i < h; i++) {
+        out[outBase + i] += window[wOff + i] * this.kernelT[kOff + i];
       }
-      out[outBase + h] = sum;
     }
   }
 }

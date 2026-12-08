@@ -2,6 +2,7 @@ package com.igormaznitsa.nanollvm.models.internal.yolo;
 
 import com.igormaznitsa.nanollvm.tensor.MatmulRuntime;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
+import com.igormaznitsa.nanollvm.tensor.VectorMath;
 
 /**
  * Position-sensitive attention used inside C2PSA and the attention C3k2.
@@ -87,25 +88,11 @@ final class YoloAttention {
       mixed, offset, headBase + this.keyDim * 2, this.headDim, tokens, height, width);
     float[] scores = new float[tokens * tokens];
     runtime.linear(query, 0, key, 0, null, scores, 0, tokens, this.keyDim, tokens);
-    float[] sums = new float[tokens];
     runtime.parallelRanges(tokens, (query0, query1) -> {
       for (int q = query0; q < query1; q++) {
         int row = q * tokens;
-        float max = Float.NEGATIVE_INFINITY;
-        for (int k = 0; k < tokens; k++) {
-          float scaled = scores[row + k] * this.scale;
-          scores[row + k] = scaled;
-          if (scaled > max) {
-            max = scaled;
-          }
-        }
-        float sum = 0f;
-        for (int k = 0; k < tokens; k++) {
-          float exp = (float) Math.exp(scores[row + k] - max);
-          scores[row + k] = exp;
-          sum += exp;
-        }
-        sums[q] = sum;
+        VectorMath.scale(scores, row, this.scale, scores, row, tokens);
+        VectorMath.softmaxRow(scores, row, scores, row, tokens);
       }
     });
     float[] valueByChannel = new float[this.headDim * tokens];
@@ -121,13 +108,9 @@ final class YoloAttention {
     int outBase = head * this.headDim;
     int plane = height * width;
     for (int q = 0; q < tokens; q++) {
-      float inv = 1f / sums[q];
-      int y = q / width;
-      int x = q - y * width;
-      int pixel = y * width + x;
       int src = q * this.headDim;
       for (int d = 0; d < this.headDim; d++) {
-        attended[(outBase + d) * plane + pixel] = mixedOut[src + d] * inv;
+        attended[(outBase + d) * plane + q] = mixedOut[src + d];
       }
     }
   }

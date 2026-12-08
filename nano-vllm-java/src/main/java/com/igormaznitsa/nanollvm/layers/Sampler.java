@@ -3,7 +3,6 @@ package com.igormaznitsa.nanollvm.layers;
 import static java.util.Objects.requireNonNull;
 
 import com.igormaznitsa.nanollvm.tensor.Tensor;
-
 import java.util.Arrays;
 import java.util.Random;
 
@@ -27,6 +26,23 @@ import java.util.Random;
  * @see com.igormaznitsa.nanollvm.llm.SamplingParams
  */
 public final class Sampler {
+
+  private static boolean betterLogit(
+    final float[] data, final int base, final int left, final int right
+  ) {
+    return worseLogit(data, base, right, left);
+  }
+
+  private static boolean worseLogit(
+    final float[] data, final int base, final int left, final int right
+  ) {
+    float leftScore = data[base + left];
+    float rightScore = data[base + right];
+    if (leftScore != rightScore) {
+      return leftScore < rightScore;
+    }
+    return left > right;
+  }
 
   /**
    * Draws one token id per logit row.
@@ -88,17 +104,150 @@ public final class Sampler {
     if (topK == 1) {
       return this.argmax(logits, row, vocab);
     }
+    if (topK > 0 && topK < vocab) {
+      return this.sampleTopKFirst(logits, row, vocab, temperature, topK, topP, random);
+    }
 
     float[] scores = this.softmaxRow(logits, row, vocab, temperature);
-    if (topK > 0 && topK < vocab) {
-      this.keepHighest(scores, topK);
-      this.renormalize(scores);
-    }
     if (topP < 1f) {
       this.keepNucleus(scores, topP);
       this.renormalize(scores);
     }
     return this.drawGumbel(scores, random);
+  }
+
+  private int sampleTopKFirst(
+    final Tensor logits,
+    final int row,
+    final int vocab,
+    final float temperature,
+    final int topK,
+    final float topP,
+    final Random random
+  ) {
+    int base = logits.offset() + row * vocab;
+    float[] data = logits.data();
+    int[] heap = new int[topK];
+    int size = 0;
+    for (int index = 0; index < vocab; index++) {
+      if (size < topK) {
+        heap[size] = index;
+        this.siftUpLogit(data, base, heap, size);
+        size++;
+        continue;
+      }
+      if (betterLogit(data, base, index, heap[0])) {
+        heap[0] = index;
+        this.siftDownLogit(data, base, heap, size, 0);
+      }
+    }
+
+    float maxLogit = Float.NEGATIVE_INFINITY;
+    for (int i = 0; i < size; i++) {
+      float v = data[base + heap[i]];
+      if (v > maxLogit) {
+        maxLogit = v;
+      }
+    }
+    float invTemp = 1.0f / temperature;
+    float[] probs = new float[size];
+    float sum = 0f;
+    for (int i = 0; i < size; i++) {
+      float e = (float) Math.exp((data[base + heap[i]] - maxLogit) * invTemp);
+      probs[i] = e;
+      sum += e;
+    }
+    float invSum = sum > 0f ? 1.0f / sum : 0f;
+    for (int i = 0; i < size; i++) {
+      probs[i] *= invSum;
+    }
+
+    int keptCount = size;
+    if (topP < 1f) {
+      this.sortBestFirst(heap, probs, size);
+      float cumulative = 0f;
+      keptCount = 0;
+      float keptSum = 0f;
+      for (int i = 0; i < size; i++) {
+        keptCount++;
+        keptSum += probs[i];
+        cumulative += probs[i];
+        if (cumulative >= topP) {
+          break;
+        }
+      }
+      if (keptSum > 0f) {
+        float invKept = 1.0f / keptSum;
+        for (int i = 0; i < keptCount; i++) {
+          probs[i] *= invKept;
+        }
+      }
+    }
+
+    int bestToken = heap[0];
+    float bestScore = Float.NEGATIVE_INFINITY;
+    for (int i = 0; i < keptCount; i++) {
+      float p = probs[i];
+      if (p <= 0f) {
+        continue;
+      }
+      float gumbel = (float) -Math.log(Math.max(1e-10, random.nextFloat()));
+      float score = p / Math.max(1e-10f, gumbel);
+      if (score > bestScore) {
+        bestScore = score;
+        bestToken = heap[i];
+      }
+    }
+    return bestToken;
+  }
+
+  private void sortBestFirst(final int[] indices, final float[] probs, final int size) {
+    for (int i = 1; i < size; i++) {
+      int idx = indices[i];
+      float p = probs[i];
+      int j = i - 1;
+      while (j >= 0 && (probs[j] < p || (probs[j] == p && indices[j] > idx))) {
+        indices[j + 1] = indices[j];
+        probs[j + 1] = probs[j];
+        j--;
+      }
+      indices[j + 1] = idx;
+      probs[j + 1] = p;
+    }
+  }
+
+  private void siftUpLogit(final float[] data, final int base, final int[] heap, final int index) {
+    int node = index;
+    while (node > 0) {
+      int parent = (node - 1) / 2;
+      if (!worseLogit(data, base, heap[node], heap[parent])) {
+        break;
+      }
+      this.swap(heap, node, parent);
+      node = parent;
+    }
+  }
+
+  private void siftDownLogit(
+    final float[] data, final int base, final int[] heap, final int size, final int index
+  ) {
+    int node = index;
+    while (true) {
+      int left = node * 2 + 1;
+      if (left >= size) {
+        return;
+      }
+      int right = left + 1;
+      int worst = left;
+      if (right < size && worseLogit(data, base, heap[right], heap[left])) {
+        worst = right;
+      }
+      if (!worseLogit(data, base, heap[worst], heap[node])) {
+        return;
+      }
+      this.swap(heap, node, worst);
+      node = worst;
+    }
   }
 
   private int argmax(final Tensor logits, final int row, final int vocab) {
@@ -138,37 +287,25 @@ public final class Sampler {
     float[] scores = new float[vocab];
     int base = logits.offset() + row * vocab;
     float[] data = logits.data();
-    float max = Float.NEGATIVE_INFINITY;
+    float maxLogit = Float.NEGATIVE_INFINITY;
     for (int i = 0; i < vocab; i++) {
-      float value = data[base + i] / temperature;
-      scores[i] = value;
-      if (value > max) {
-        max = value;
+      float value = data[base + i];
+      if (value > maxLogit) {
+        maxLogit = value;
       }
     }
+    float invTemp = 1.0f / temperature;
     float sum = 0f;
     for (int i = 0; i < vocab; i++) {
-      float exponent = (float) Math.exp(scores[i] - max);
+      float exponent = (float) Math.exp((data[base + i] - maxLogit) * invTemp);
       scores[i] = exponent;
       sum += exponent;
     }
-    float inverse = 1f / sum;
+    float inverse = sum > 0f ? 1f / sum : 0f;
     for (int i = 0; i < vocab; i++) {
       scores[i] *= inverse;
     }
     return scores;
-  }
-
-  private void keepHighest(final float[] scores, final int topK) {
-    int[] best = this.topIndices(scores, topK);
-    float[] kept = new float[topK];
-    for (int i = 0; i < topK; i++) {
-      kept[i] = scores[best[i]];
-    }
-    Arrays.fill(scores, 0f);
-    for (int i = 0; i < topK; i++) {
-      scores[best[i]] = kept[i];
-    }
   }
 
   private void keepNucleus(final float[] scores, final float topP) {
@@ -255,56 +392,6 @@ public final class Sampler {
       }
     }
     return best;
-  }
-
-  private int[] topIndices(final float[] scores, final int k) {
-    int[] heap = new int[k];
-    int size = 0;
-    for (int index = 0; index < scores.length; index++) {
-      if (size < k) {
-        heap[size] = index;
-        this.siftUp(scores, heap, size);
-        size++;
-        continue;
-      }
-      if (this.better(scores, index, heap[0])) {
-        heap[0] = index;
-        this.siftDown(scores, heap, size, 0);
-      }
-    }
-    return heap;
-  }
-
-  private void siftUp(final float[] scores, final int[] heap, final int index) {
-    int node = index;
-    while (node > 0) {
-      int parent = (node - 1) / 2;
-      if (!this.worse(scores, heap[node], heap[parent])) {
-        break;
-      }
-      this.swap(heap, node, parent);
-      node = parent;
-    }
-  }
-
-  private void siftDown(final float[] scores, final int[] heap, final int size, final int index) {
-    int node = index;
-    while (true) {
-      int left = node * 2 + 1;
-      if (left >= size) {
-        return;
-      }
-      int right = left + 1;
-      int worst = left;
-      if (right < size && this.worse(scores, heap[right], heap[left])) {
-        worst = right;
-      }
-      if (!this.worse(scores, heap[worst], heap[node])) {
-        return;
-      }
-      this.swap(heap, node, worst);
-      node = worst;
-    }
   }
 
   private boolean better(final float[] scores, final int left, final int right) {

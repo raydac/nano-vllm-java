@@ -4,8 +4,11 @@ import static java.util.Objects.requireNonNull;
 
 import com.igormaznitsa.nanollvm.engine.DeltaNetStateArena;
 import com.igormaznitsa.nanollvm.internal.Context;
+import com.igormaznitsa.nanollvm.tensor.MatmulRuntime;
 import com.igormaznitsa.nanollvm.tensor.Ops;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
+import com.igormaznitsa.nanollvm.tensor.VectorMath;
+import java.util.Arrays;
 
 /**
  * Qwen3.5 linear-attention block: causal depthwise conv, then a gated delta-rule recurrence,
@@ -27,7 +30,7 @@ public final class GatedDeltaNet {
   private final Linear.Row alphaProj;
   private final Linear.Row outProj;
   private final float[] convKernel;
-  private final float[] aLog;
+  private final float[] negExpA;
   private final float[] dtBias;
   private final Tensor normWeight;
   private final int convDim;
@@ -148,7 +151,11 @@ public final class GatedDeltaNet {
     this.queryScale = (float) (1.0 / Math.sqrt(keyHeadDim));
     this.normEps = normEps;
     this.layerIndex = layerIndex;
-    this.aLog = requireVector(aLog, numValueHeads, "A_log");
+    float[] rawALog = requireVector(aLog, numValueHeads, "A_log");
+    this.negExpA = new float[numValueHeads];
+    for (int h = 0; h < numValueHeads; h++) {
+      this.negExpA[h] = (float) -Math.exp(rawALog[h]);
+    }
     this.dtBias = requireVector(dtBias, numValueHeads, "dt_bias");
     this.normWeight = requireNonNull(normWeight, "normWeight");
   }
@@ -163,15 +170,9 @@ public final class GatedDeltaNet {
     for (int t = 0; t < tokens; t++) {
       for (int h = 0; h < heads; h++) {
         int base = (t * heads + h) * dim;
-        float sum = 0f;
-        for (int i = 0; i < dim; i++) {
-          float v = data[base + i];
-          sum += v * v;
-        }
+        float sum = VectorMath.sumSquares(data, base, dim);
         float inv = (float) (scale / Math.sqrt(sum + 1e-6));
-        for (int i = 0; i < dim; i++) {
-          data[base + i] *= inv;
-        }
+        VectorMath.scale(data, base, inv, data, base, dim);
       }
     }
   }
@@ -188,14 +189,6 @@ public final class GatedDeltaNet {
     return tensor.toFloatArray();
   }
 
-  private static float[] sigmoid(final float[] values) {
-    float[] out = new float[values.length];
-    for (int i = 0; i < values.length; i++) {
-      out[i] = (float) (1.0 / (1.0 + Math.exp(-values[i])));
-    }
-    return out;
-  }
-
   private static float silu(final float value) {
     return (float) (value / (1.0 + Math.exp(-value)));
   }
@@ -205,6 +198,14 @@ public final class GatedDeltaNet {
       return value;
     }
     return (float) Math.log1p(Math.exp(value));
+  }
+
+  private static float[] sigmoid(final float[] values, final int off, final int n) {
+    float[] out = new float[n];
+    for (int i = 0; i < n; i++) {
+      out[i] = (float) (1.0 / (1.0 + Math.exp(-values[off + i])));
+    }
+    return out;
   }
 
   /**
@@ -217,22 +218,28 @@ public final class GatedDeltaNet {
   public Tensor forward(final Tensor hiddenStates, final Context ctx) {
     requireNonNull(ctx, "ctx");
     int tokens = hiddenStates.size(0);
-    float[] mixed = this.qkvProj.forward(hiddenStates, ctx).toFloatArray();
+    Tensor qkvTensor = this.qkvProj.forward(hiddenStates, ctx);
+    float[] mixed = qkvTensor.offset() == 0 ? qkvTensor.data() : qkvTensor.toFloatArray();
     this.causalConv(mixed, tokens, ctx);
-    float[] query = new float[tokens * this.keyDim];
-    float[] key = new float[tokens * this.keyDim];
-    float[] value = new float[tokens * this.valueDim];
+    Tensor queryTensor = Tensor.uninitialized(tokens, this.keyDim);
+    Tensor keyTensor = Tensor.uninitialized(tokens, this.keyDim);
+    Tensor valueTensor = Tensor.uninitialized(tokens, this.valueDim);
+    float[] query = queryTensor.data();
+    float[] key = keyTensor.data();
+    float[] value = valueTensor.data();
     this.splitQkv(mixed, tokens, query, key, value);
     l2Normalize(query, tokens, this.numKeyHeads, this.keyHeadDim, this.queryScale);
     l2Normalize(key, tokens, this.numKeyHeads, this.keyHeadDim, 1f);
 
-    float[] beta = sigmoid(this.betaProj.forward(hiddenStates, ctx).toFloatArray());
-    float[] decay = this.decayOf(this.alphaProj.forward(hiddenStates, ctx).toFloatArray(), tokens);
-    float[] core = new float[tokens * this.valueDim];
-    this.recurrent(query, key, value, beta, decay, core, tokens, ctx);
+    Tensor betaTensor = this.betaProj.forward(hiddenStates, ctx);
+    float[] beta = sigmoid(betaTensor.data(), betaTensor.offset(), betaTensor.numel());
+    Tensor alphaTensor = this.alphaProj.forward(hiddenStates, ctx);
+    float[] decay = this.decayOf(alphaTensor.data(), alphaTensor.offset(), tokens);
+    Tensor coreTensor = Tensor.uninitialized(tokens, this.numValueHeads, this.valueHeadDim);
+    this.recurrent(query, key, value, beta, decay, coreTensor.data(), tokens, ctx);
 
     Tensor gated = this.gateNorm(
-      Tensor.of(core, tokens, this.numValueHeads, this.valueHeadDim),
+      coreTensor,
       this.zProj.forward(hiddenStates, ctx)
         .reshape(tokens, this.numValueHeads, this.valueHeadDim));
     return this.outProj.forward(
@@ -278,20 +285,49 @@ public final class GatedDeltaNet {
     final int stateLen
   ) {
     int seq = end - start;
+    if (seq == 1) {
+      this.convSingleToken(mixed, start * this.convDim, state, stateLen);
+      return;
+    }
     float[] raw = new float[seq * this.convDim];
     System.arraycopy(mixed, start * this.convDim, raw, 0, raw.length);
     for (int t = 0; t < seq; t++) {
       int outRow = (start + t) * this.convDim;
       for (int c = 0; c < this.convDim; c++) {
         float acc = 0f;
+        int kBase = c * this.kernelSize;
         for (int k = 0; k < this.kernelSize; k++) {
-          acc += this.convKernel[c * this.kernelSize + k]
-            * this.sample(raw, state, t, c, k, stateLen);
+          acc += this.convKernel[kBase + k] * this.sample(raw, state, t, c, k, stateLen);
         }
         mixed[outRow + c] = silu(acc);
       }
     }
     this.storeConvState(raw, seq, state, stateLen);
+  }
+
+  private void convSingleToken(
+    final float[] mixed,
+    final int rowOff,
+    final float[] state,
+    final int stateLen
+  ) {
+    float[] kernel = this.convKernel;
+    int kSize = this.kernelSize;
+    int dim = this.convDim;
+    for (int c = 0; c < dim; c++) {
+      int sBase = c * stateLen;
+      int kBase = c * kSize;
+      float raw = mixed[rowOff + c];
+      float acc = raw * kernel[kBase + stateLen];
+      for (int s = 0; s < stateLen; s++) {
+        acc += state[sBase + s] * kernel[kBase + s];
+      }
+      if (stateLen > 1) {
+        System.arraycopy(state, sBase + 1, state, sBase, stateLen - 1);
+      }
+      state[sBase + stateLen - 1] = raw;
+      mixed[rowOff + c] = silu(acc);
+    }
   }
 
   private float sample(
@@ -354,9 +390,10 @@ public final class GatedDeltaNet {
   ) {
     DeltaNetStateArena arena = ctx.deltaCache();
     int[] seqIds = ctx.seqIds();
+    MatmulRuntime runtime = ctx.matmul() == null ? MatmulRuntime.sequential() : ctx.matmul();
     if (arena == null || seqIds == null) {
       float[] state = new float[this.numValueHeads * this.keyHeadDim * this.valueHeadDim];
-      this.ruleRange(query, key, value, beta, decay, core, 0, tokens, state);
+      this.ruleRangeParallel(query, key, value, beta, decay, core, 0, tokens, state, runtime);
       return;
     }
     if (ctx.isPrefill()) {
@@ -367,17 +404,39 @@ public final class GatedDeltaNet {
         if (end <= start) {
           continue;
         }
-        this.ruleRange(
+        this.ruleRangeParallel(
           query, key, value, beta, decay, core, start, end,
-          arena.recurrentState(seqIds[start], this.layerIndex));
+          arena.recurrentState(seqIds[start], this.layerIndex), runtime);
       }
       return;
     }
     for (int t = 0; t < tokens; t++) {
-      this.ruleRange(
+      this.ruleRangeParallel(
         query, key, value, beta, decay, core, t, t + 1,
-        arena.recurrentState(seqIds[t], this.layerIndex));
+        arena.recurrentState(seqIds[t], this.layerIndex), runtime);
     }
+  }
+
+  private void ruleRangeParallel(
+    final float[] query,
+    final float[] key,
+    final float[] value,
+    final float[] beta,
+    final float[] decay,
+    final float[] core,
+    final int start,
+    final int end,
+    final float[] state,
+    final MatmulRuntime runtime
+  ) {
+    if (this.numValueHeads <= 1 || runtime.cpuThreads() <= 1) {
+      this.ruleHeads(query, key, value, beta, decay, core, start, end, state, 0,
+        this.numValueHeads);
+      return;
+    }
+    runtime.parallelRanges(
+      this.numValueHeads,
+      (h0, h1) -> this.ruleHeads(query, key, value, beta, decay, core, start, end, state, h0, h1));
   }
 
   /**
@@ -394,33 +453,50 @@ public final class GatedDeltaNet {
     final int end,
     final float[] state
   ) {
+    this.ruleHeads(query, key, value, beta, decay, core, start, end, state, 0, this.numValueHeads);
+  }
+
+  private void ruleHeads(
+    final float[] query,
+    final float[] key,
+    final float[] value,
+    final float[] beta,
+    final float[] decay,
+    final float[] core,
+    final int start,
+    final int end,
+    final float[] state,
+    final int headStart,
+    final int headEnd
+  ) {
     int kDim = this.keyHeadDim;
     int vDim = this.valueHeadDim;
-    for (int t = start; t < end; t++) {
-      for (int h = 0; h < this.numValueHeads; h++) {
-        int keyHead = this.tiledValueHeads ? h % this.numKeyHeads : h / this.headGroup;
+    int kvStride = kDim * vDim;
+    float[] predicted = new float[vDim];
+    float[] delta = new float[vDim];
+    for (int h = headStart; h < headEnd; h++) {
+      int keyHead = this.tiledValueHeads ? h % this.numKeyHeads : h / this.headGroup;
+      int sBase = h * kvStride;
+      for (int t = start; t < end; t++) {
         int qBase = (t * this.numKeyHeads + keyHead) * kDim;
         int vBase = (t * this.numValueHeads + h) * vDim;
-        int sBase = (h * kDim) * vDim;
-        float scale = (float) Math.exp(decay[t * this.numValueHeads + h]);
-        for (int i = 0; i < kDim * vDim; i++) {
-          state[sBase + i] *= scale;
-        }
+        float decayScale = (float) Math.exp(decay[t * this.numValueHeads + h]);
         float betaT = beta[t * this.numValueHeads + h];
+
+        Arrays.fill(predicted, 0f);
+        for (int k = 0; k < kDim; k++) {
+          VectorMath.scaleAndAxpy(
+            state, sBase + k * vDim, decayScale, key[qBase + k], predicted, 0, vDim);
+        }
+
         for (int v = 0; v < vDim; v++) {
-          float predicted = 0f;
-          for (int k = 0; k < kDim; k++) {
-            predicted += state[sBase + k * vDim + v] * key[qBase + k];
-          }
-          float delta = (value[vBase + v] - predicted) * betaT;
-          for (int k = 0; k < kDim; k++) {
-            state[sBase + k * vDim + v] += key[qBase + k] * delta;
-          }
-          float out = 0f;
-          for (int k = 0; k < kDim; k++) {
-            out += state[sBase + k * vDim + v] * query[qBase + k];
-          }
-          core[vBase + v] = out;
+          delta[v] = (value[vBase + v] - predicted[v]) * betaT;
+        }
+
+        Arrays.fill(core, vBase, vBase + vDim, 0f);
+        for (int k = 0; k < kDim; k++) {
+          VectorMath.rank1UpdateAndReadout(
+            state, sBase + k * vDim, key[qBase + k], delta, 0, query[qBase + k], core, vBase, vDim);
         }
       }
     }
@@ -429,21 +505,17 @@ public final class GatedDeltaNet {
   private Tensor gateNorm(final Tensor core, final Tensor gate) {
     Tensor normed = Ops.rmsNorm(core, this.normWeight, this.normEps, false);
     float[] data = normed.data();
-    float[] z = gate.data();
-    int zOff = gate.offset();
-    for (int i = 0; i < data.length; i++) {
-      data[i] *= silu(z[zOff + i]);
-    }
+    VectorMath.siluMul(gate.data(), gate.offset(), data, 0, data, 0, normed.numel());
     return normed;
   }
 
-  private float[] decayOf(final float[] alpha, final int tokens) {
+  private float[] decayOf(final float[] alpha, final int alphaOff, final int tokens) {
     float[] decay = new float[tokens * this.numValueHeads];
+    int heads = this.numValueHeads;
     for (int t = 0; t < tokens; t++) {
-      for (int h = 0; h < this.numValueHeads; h++) {
-        float a = (float) Math.exp(this.aLog[h]);
-        decay[t * this.numValueHeads + h] =
-          -a * softplus(alpha[t * this.numValueHeads + h] + this.dtBias[h]);
+      int base = t * heads;
+      for (int h = 0; h < heads; h++) {
+        decay[base + h] = this.negExpA[h] * softplus(alpha[alphaOff + base + h] + this.dtBias[h]);
       }
     }
     return decay;

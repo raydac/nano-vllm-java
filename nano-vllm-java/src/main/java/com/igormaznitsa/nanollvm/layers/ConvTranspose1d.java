@@ -32,6 +32,7 @@ public final class ConvTranspose1d {
   private final int inChannels;
   private final int outChannels;
   private final int kernel;
+  private volatile float[] cachedPackedWeight;
 
   /**
    * Transposed convolution with optional bias, no extra output padding, stride-1 dilation, one
@@ -165,7 +166,7 @@ public final class ConvTranspose1d {
     final MatmulRuntime matmul
   ) {
     int patch = this.outChannels * this.kernel;
-    float[] packedWeight = this.packWeight();
+    float[] packedWeight = this.packedWeight();
     int tile = Math.min(inLength, PACK_TILE);
     float[] rows = new float[tile * this.inChannels];
     float[] taps = new float[tile * patch];
@@ -180,6 +181,16 @@ public final class ConvTranspose1d {
         rows, 0, packedWeight, 0, null, taps, 0, count, this.inChannels, patch);
       this.scatterTaps(dest, outLength, taps, time, count, patch);
     }
+  }
+
+  private float[] packedWeight() {
+    float[] cached = this.cachedPackedWeight;
+    if (cached != null) {
+      return cached;
+    }
+    float[] packed = this.packWeight();
+    this.cachedPackedWeight = packed;
+    return packed;
   }
 
   private float[] packWeight() {

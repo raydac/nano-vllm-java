@@ -2,7 +2,11 @@ package com.igormaznitsa.nanollvm.models.llmarch;
 
 import static java.util.Objects.requireNonNull;
 
-import com.igormaznitsa.nanollvm.models.internal.BitNetMath;
+import com.igormaznitsa.nanollvm.chat.LlmListener;
+import com.igormaznitsa.nanollvm.chat.LlmListeners;
+import com.igormaznitsa.nanollvm.models.internal.BitNetWeight;
+import com.igormaznitsa.nanollvm.models.internal.WeightBag;
+import com.igormaznitsa.nanollvm.models.llmcontainer.LoadProgress;
 import com.igormaznitsa.nanollvm.models.llmcontainer.SafetensorsReader;
 import com.igormaznitsa.nanollvm.models.llmcontainer.SafetensorsTransport;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
@@ -13,37 +17,60 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Expands a packed BitNet safetensors folder into dense float matrices. Each uint8 projection is
- * four ternary rows per byte, multiplied by its {@code weight_scale}. The loader then fuses Q/K/V
- * and gate/up the same way as Llama.
+ * Loads a packed BitNet safetensors folder keeping uint8 ternary projections packed (four ternary
+ * rows per byte plus {@code weight_scale}) so a 2B model stays near 1.2 GB instead of expanding to
+ * ~12 GB of float32.
  */
 final class BitNetWeights {
 
   private BitNetWeights() {
   }
 
-  static Map<String, Tensor> read(final SafetensorsTransport transport) throws IOException {
+  static WeightBag readPacked(
+    final SafetensorsTransport transport,
+    final LlmListener io
+  ) throws IOException {
     requireNonNull(transport, "transport");
+    LlmListener streams = io == null ? LlmListeners.silent() : io;
     Map<String, List<SafetensorsTransport.TensorRef>> byShard = new LinkedHashMap<>();
+    int totalTensors = 0;
     for (SafetensorsTransport.TensorRef ref : transport.tensorIndex()) {
       byShard.computeIfAbsent(ref.shardLabel(), ignored -> new ArrayList<>()).add(ref);
-    }
-    Map<String, Tensor> named = new LinkedHashMap<>();
-    for (var shard : byShard.entrySet()) {
-      try (SafetensorsReader reader = transport.openShard(shard.getKey())) {
-        Map<String, Float> scales = scales(reader, shard.getValue());
-        for (SafetensorsTransport.TensorRef ref : shard.getValue()) {
-          if (ref.name().endsWith(".weight_scale")) {
-            continue;
-          }
-          named.put(ref.name(), tensor(reader, ref, scales));
-        }
+      if (!ref.name().endsWith(".weight_scale")) {
+        totalTensors++;
       }
     }
-    if (named.isEmpty()) {
+    LoadProgress progress = new LoadProgress("BitNet Weights", Math.max(1, totalTensors), streams);
+    Map<String, Object> bag = new LinkedHashMap<>();
+    long loadedBytes = 0L;
+    try {
+      for (var shard : byShard.entrySet()) {
+        try (SafetensorsReader reader = transport.openShard(shard.getKey())) {
+          Map<String, Float> scales = scales(reader, shard.getValue());
+          for (SafetensorsTransport.TensorRef ref : shard.getValue()) {
+            if (ref.name().endsWith(".weight_scale")) {
+              continue;
+            }
+            String canonical = ModelLoader.canonicalWeightName(ref.name());
+            Object loaded = weight(reader, ref, canonical, scales);
+            if (bag.putIfAbsent(canonical, loaded) != null) {
+              throw new IllegalStateException("duplicate BitNet weight: " + canonical);
+            }
+            loadedBytes += ref.byteSize();
+            progress.step("%s | %s (%.0f MiB)".formatted(
+              shard.getKey(), ref.name(), loadedBytes / (1024.0 * 1024.0)));
+          }
+        }
+      }
+      progress.finish("%.0f MiB packed BitNet loaded".formatted(loadedBytes / (1024.0 * 1024.0)));
+    } catch (RuntimeException | IOException e) {
+      progress.finish("failed");
+      throw e;
+    }
+    if (bag.isEmpty()) {
       throw new IllegalStateException("no BitNet tensors in " + transport.label());
     }
-    return named;
+    return new WeightBag(bag);
   }
 
   private static Map<String, Float> scales(
@@ -66,9 +93,10 @@ final class BitNetWeights {
     return scales;
   }
 
-  private static Tensor tensor(
+  private static Object weight(
     final SafetensorsReader reader,
     final SafetensorsTransport.TensorRef ref,
+    final String canonical,
     final Map<String, Float> scales
   ) {
     if (ref.name().endsWith("_proj.weight")) {
@@ -85,8 +113,12 @@ final class BitNetWeights {
       if (ref.shape().length != 2) {
         throw new IllegalArgumentException(ref.name() + " must be a matrix");
       }
-      return BitNetMath.unpackWeight(
-        reader.getRaw(ref.storageName()), ref.shape()[0], ref.shape()[1], scale);
+      return new BitNetWeight(
+        canonical,
+        reader.getRaw(ref.storageName()),
+        ref.shape()[0],
+        ref.shape()[1],
+        scale);
     }
     return reader.getTensor(ref.storageName());
   }

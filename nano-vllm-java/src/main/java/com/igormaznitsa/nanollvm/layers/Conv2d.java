@@ -73,6 +73,35 @@ public final class Conv2d {
   }
 
   /**
+   * Shares one patch buffer and one row buffer across packed convolutions on this thread
+   * for the duration of {@code work}. Nested calls use that same buffer. Both arrays are
+   * dropped when {@code work} returns, including when it throws, so a pooled thread does not
+   * keep the picture.
+   *
+   * @param work picture forward that calls {@link #forward(Tensor, MatmulRuntime, boolean)}
+   * @param <T>  value produced by {@code work}
+   * @return the value {@code work} returns
+   */
+  public static <T> T reusingPatches(final Supplier<T> work) {
+    requireNonNull(work, "work");
+    if (SCRATCH.get() != null) {
+      return work.get();
+    }
+
+    SCRATCH.set(new ImageMatmulScratch());
+    try {
+      return work.get();
+    } finally {
+      SCRATCH.remove();
+    }
+  }
+
+  static float[] currentPatches() {
+    ImageMatmulScratch scratch = SCRATCH.get();
+    return scratch == null ? null : scratch.patches;
+  }
+
+  /**
    * Applies the filter on the calling thread.
    *
    * @param input {@code [inChannels, height, width]}
@@ -115,64 +144,35 @@ public final class Conv2d {
     if (outHeight < 1 || outWidth < 1) {
       throw new IllegalArgumentException("conv2d output spatial size is < 1");
     }
-    Tensor output = Tensor.zeros(this.outChannels, outHeight, outWidth);
+    Tensor output = Tensor.uninitialized(this.outChannels, outHeight, outWidth);
     MatmulRuntime matmul = runtime == null ? MatmulRuntime.sequential() : runtime;
     if (this.onDevice(input, output, height, width, matmul, fuseSilu)) {
       return output;
     }
     if (this.usesPackedMatmul(outHeight * outWidth)) {
-      this.forwardPacked(input, output, height, width, outHeight, outWidth, matmul);
-    } else {
-      this.forwardDirect(input, output, height, width, outHeight, outWidth, matmul);
+      this.forwardPacked(input, output, height, width, outHeight, outWidth, matmul, fuseSilu);
+      return output;
     }
+    this.forwardDirect(input, output, height, width, outHeight, outWidth, matmul);
     if (fuseSilu) {
       this.applySilu(output, matmul);
     }
     return output;
   }
 
-  /**
-   * Shares one patch buffer and one row buffer across packed convolutions on this thread
-   * for the duration of {@code work}. Nested calls use that same buffer. Both arrays are
-   * dropped when {@code work} returns, including when it throws, so a pooled thread does not
-   * keep the picture.
-   *
-   * @param work picture forward that calls {@link #forward(Tensor, MatmulRuntime, boolean)}
-   * @param <T>  value produced by {@code work}
-   * @return the value {@code work} returns
-   */
-  public static <T> T reusingPatches(final Supplier<T> work) {
-    requireNonNull(work, "work");
-    if (SCRATCH.get() != null) {
-      return work.get();
-    }
-
-    SCRATCH.set(new ImageMatmulScratch());
-    try {
-      return work.get();
-    } finally {
-      SCRATCH.remove();
-    }
-  }
-
-  static float[] currentPatches() {
-    ImageMatmulScratch scratch = SCRATCH.get();
-    return scratch == null ? null : scratch.patches;
-  }
-
   private boolean onDevice(
-      final Tensor input, final Tensor output, final int height, final int width,
-      final MatmulRuntime runtime, final boolean fuseSilu
+    final Tensor input, final Tensor output, final int height, final int width,
+    final MatmulRuntime runtime, final boolean fuseSilu
   ) {
     return runtime.conv2d(
-        input.data(), input.offset(),
-        this.weight.data(), this.weight.offset(),
-        this.bias == null ? null : this.bias.data(),
-        this.bias == null ? 0 : this.bias.offset(),
-        output.data(), output.offset(),
-        this.inChannels, height, width,
-        this.outChannels, this.kernel, this.stride, this.padding, this.groups,
-        fuseSilu);
+      input.data(), input.offset(),
+      this.weight.data(), this.weight.offset(),
+      this.bias == null ? null : this.bias.data(),
+      this.bias == null ? 0 : this.bias.offset(),
+      output.data(), output.offset(),
+      this.inChannels, height, width,
+      this.outChannels, this.kernel, this.stride, this.padding, this.groups,
+      fuseSilu);
   }
 
   private void applySilu(final Tensor output, final MatmulRuntime runtime) {
@@ -202,7 +202,8 @@ public final class Conv2d {
     final int width,
     final int outHeight,
     final int outWidth,
-    final MatmulRuntime runtime
+    final MatmulRuntime runtime,
+    final boolean fuseSilu
   ) {
     int spatial = outHeight * outWidth;
     int patch = this.inChannels * this.kernel * this.kernel;
@@ -221,7 +222,7 @@ public final class Conv2d {
       null,
       rows, 0,
       spatial, patch, this.outChannels);
-    this.scatterChannels(output, rows, spatial, runtime);
+    this.scatterChannels(output, rows, spatial, runtime, fuseSilu);
   }
 
   private void packRows(
@@ -346,19 +347,31 @@ public final class Conv2d {
     final Tensor output,
     final float[] rows,
     final int spatial,
-    final MatmulRuntime runtime
+    final MatmulRuntime runtime,
+    final boolean fuseSilu
   ) {
     float[] dest = output.data();
     int destOff = output.offset();
     float[] biasData = this.bias == null ? null : this.bias.data();
     int biasOff = this.bias == null ? 0 : this.bias.offset();
     int outputs = this.outChannels;
+    final int tile = 32;
     runtime.parallelRanges(outputs, (oc0, oc1) -> {
-      for (int oc = oc0; oc < oc1; oc++) {
-        float biasValue = biasData == null ? 0f : biasData[biasOff + oc];
-        int plane = destOff + oc * spatial;
-        for (int s = 0; s < spatial; s++) {
-          dest[plane + s] = rows[s * outputs + oc] + biasValue;
+      for (int s0 = 0; s0 < spatial; s0 += tile) {
+        int s1 = Math.min(spatial, s0 + tile);
+        for (int oc = oc0; oc < oc1; oc++) {
+          float biasValue = biasData == null ? 0f : biasData[biasOff + oc];
+          int plane = destOff + oc * spatial;
+          if (fuseSilu) {
+            for (int s = s0; s < s1; s++) {
+              float v = rows[s * outputs + oc] + biasValue;
+              dest[plane + s] = v / (1f + (float) Math.exp(-v));
+            }
+          } else {
+            for (int s = s0; s < s1; s++) {
+              dest[plane + s] = rows[s * outputs + oc] + biasValue;
+            }
+          }
         }
       }
     });

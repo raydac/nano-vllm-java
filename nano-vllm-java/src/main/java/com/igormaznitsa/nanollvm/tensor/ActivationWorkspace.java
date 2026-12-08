@@ -122,8 +122,8 @@ public final class ActivationWorkspace {
     this.inLayer = false;
   }
 
-  Tensor allocate(final int[] shape, final int length) {
-    float[] data = this.checkout(length);
+  Tensor allocate(final int[] shape, final int length, final boolean zero) {
+    float[] data = this.checkout(length, zero);
     Lease lease = new Lease(data);
     this.live.add(lease);
     if (this.inLayer) {
@@ -150,20 +150,22 @@ public final class ActivationWorkspace {
     this.park(lease.data);
   }
 
-  private float[] checkout(final int length) {
+  private float[] checkout(final int length, final boolean zero) {
     ArrayDeque<float[]> bin = this.free.get(length);
     if (bin == null || bin.isEmpty()) {
       return new float[length];
     }
     this.parkedFloats -= length;
     float[] data = bin.removeFirst();
-    Arrays.fill(data, 0f);
+    if (zero) {
+      Arrays.fill(data, 0f);
+    }
     return data;
   }
 
   private void park(final float[] data) {
     int length = data.length;
-    if (this.parkedFloats + length > MAX_PARKED_FLOATS) {
+    if (length > MAX_PARKED_FLOATS - this.parkedFloats) {
       return;
     }
     this.free.computeIfAbsent(length, ignored -> new ArrayDeque<>()).addFirst(data);

@@ -150,23 +150,23 @@ public final class Conv1d {
 
   private boolean usesPackedMatmul() {
     return this.groups == 1
-        && this.inChannels * this.kernel >= PACK_PATCH
-        && this.outChannels >= PACK_OUT;
+      && this.inChannels * this.kernel >= PACK_PATCH
+      && this.outChannels >= PACK_OUT;
   }
 
   private boolean usesVectorDepthwise(final int outLength) {
     return this.groups == this.inChannels
-        && this.outChannels == this.inChannels
-        && outLength >= DEPTHWISE_LENGTH
-        && FloatKernelsFactory.isVectorApiAvailable();
+      && this.outChannels == this.inChannels
+      && outLength >= DEPTHWISE_LENGTH
+      && FloatKernelsFactory.isVectorApiAvailable();
   }
 
   private void forwardPacked(
-      final Tensor input,
-      final int inLength,
-      final Tensor output,
-      final int outLength,
-      final MatmulRuntime matmul
+    final Tensor input,
+    final int inLength,
+    final Tensor output,
+    final int outLength,
+    final MatmulRuntime matmul
   ) {
     int patch = this.inChannels * this.kernel;
     float[] biasArg = this.biasVector();
@@ -182,19 +182,19 @@ public final class Conv1d {
       int count = Math.min(tile, outLength - time);
       this.gatherColumns(activations, inputOff, inLength, columns, time, count, patch);
       matmul.linear(
-          columns, 0, weights, weightOff, biasArg, rows, 0, count, patch, this.outChannels);
+        columns, 0, weights, weightOff, biasArg, rows, 0, count, patch, this.outChannels);
       this.scatterRows(dest, outLength, rows, time, count);
     }
   }
 
   private void gatherColumns(
-      final float[] activations,
-      final int inputOff,
-      final int inLength,
-      final float[] columns,
-      final int time0,
-      final int count,
-      final int patch
+    final float[] activations,
+    final int inputOff,
+    final int inLength,
+    final float[] columns,
+    final int time0,
+    final int count,
+    final int patch
   ) {
     int kernel = this.kernel;
     int stride = this.stride;
@@ -215,7 +215,7 @@ public final class Conv1d {
   }
 
   private void scatterRows(
-      final float[] dest, final int outLength, final float[] rows, final int time0, final int count
+    final float[] dest, final int outLength, final float[] rows, final int time0, final int count
   ) {
     int channels = this.outChannels;
     for (int i = 0; i < count; i++) {
@@ -228,11 +228,11 @@ public final class Conv1d {
   }
 
   private void forwardDepthwise(
-      final Tensor input,
-      final int inLength,
-      final Tensor output,
-      final int outLength,
-      final MatmulRuntime matmul
+    final Tensor input,
+    final int inLength,
+    final Tensor output,
+    final int outLength,
+    final MatmulRuntime matmul
   ) {
     float[] weights = this.weight.data();
     int weightOff = this.weight.offset();
@@ -247,21 +247,21 @@ public final class Conv1d {
     int dil = this.dilation;
     if (outLength >= 16384) {
       matmul.parallelRanges(this.outChannels, (channel0, channel1) -> VectorConv1d.channels(
-          weights, weightOff, biasData, biasOff, activations, inputOff, dest,
-          channel0, channel1, inLength, outLength, kernel, stride, pad, dil));
+        weights, weightOff, biasData, biasOff, activations, inputOff, dest,
+        channel0, channel1, inLength, outLength, kernel, stride, pad, dil));
       return;
     }
     VectorConv1d.channels(
-        weights, weightOff, biasData, biasOff, activations, inputOff, dest,
-        0, this.outChannels, inLength, outLength, kernel, stride, pad, dil);
+      weights, weightOff, biasData, biasOff, activations, inputOff, dest,
+      0, this.outChannels, inLength, outLength, kernel, stride, pad, dil);
   }
 
   private void forwardDirect(
-      final Tensor input,
-      final int inLength,
-      final Tensor output,
-      final int outLength,
-      final MatmulRuntime matmul
+    final Tensor input,
+    final int inLength,
+    final Tensor output,
+    final int outLength,
+    final MatmulRuntime matmul
   ) {
     float[] weights = this.weight.data();
     int weightOff = this.weight.offset();

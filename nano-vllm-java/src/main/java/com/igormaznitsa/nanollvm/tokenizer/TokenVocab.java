@@ -71,6 +71,10 @@ final class TokenVocab {
     return this.tokenToId.containsKey(token);
   }
 
+  Map<String, Integer> entries() {
+    return this.tokenToId;
+  }
+
   List<String> specialTokens() {
     return this.specialTokens;
   }

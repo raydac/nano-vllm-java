@@ -384,11 +384,24 @@ public final class Transformer implements AutoCloseable {
     try {
       this.bindStep();
       PreparedInputs prepared = this.prepareInputs(seqs, isPrefill);
+      Tensor hidden = this.forwardHidden(prepared);
+      if (isPrefill && !this.anyCompletesPrefill(seqs)) {
+        return new int[seqs.size()];
+      }
       SamplingControls sampling = this.collectSamplingControls(seqs);
-      return this.sampleTokens(this.computeLogits(this.forwardHidden(prepared)), sampling);
+      return this.sampleTokens(this.computeLogits(hidden), sampling);
     } finally {
       this.finishStep();
     }
+  }
+
+  private boolean anyCompletesPrefill(final List<Sequence> seqs) {
+    for (Sequence seq : seqs) {
+      if (seq.numCachedTokens() + seq.numScheduledTokens() >= seq.numTokens()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

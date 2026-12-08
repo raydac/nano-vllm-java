@@ -587,23 +587,23 @@ public final class ChatSession {
     this.trimHistoryToCap();
     Tokenizer tokenizer = this.llm.tokenizer();
     this.truncateToTokenBudget(
-        this.thinkingEnabled(tokenizer), this.thinkTags(), current, modelUser);
+      this.thinkingEnabled(tokenizer), this.thinkTags(), current, modelUser);
 
     TurnStream turn = this.beginTurn();
 
     long advisorStarted = System.nanoTime();
     AdvisorEnrichment enrichment =
-        this.llm.runAdvisors(modelUser, this.priorDialogForAdvisors(current), this.samplingParams);
+      this.llm.runAdvisors(modelUser, this.priorDialogForAdvisors(current), this.samplingParams);
     this.emitAdvisorNotes(enrichment.responses());
     this.emitPreparedUserDebug(enrichment);
     this.lastAdvisorNanos = System.nanoTime() - advisorStarted;
 
     this.lastGenerateStats = GenerationStats.NONE;
     List<ChatMessage> prompt = this.promptForTurn(
-        current, enrichment.modelUserText(), isolateGeneration);
+      current, enrichment.modelUserText(), isolateGeneration);
     ChatReply reply = this.llm.tools().isEmpty()
-        ? this.generateTurn(turn, prompt)
-        : this.generateWithTools(turn, prompt);
+      ? this.generateTurn(turn, prompt)
+      : this.generateWithTools(turn, prompt);
 
     if (this.llm.tools().isEmpty()
       && this.recoverUnusableAnswers
@@ -629,13 +629,13 @@ public final class ChatSession {
    * is included, with {@code modelText} in place of the current user message.
    */
   private List<ChatMessage> promptForTurn(
-      final ChatTranscript.Entry current,
-      final String modelText,
-      final boolean isolateGeneration
+    final ChatTranscript.Entry current,
+    final String modelText,
+    final boolean isolateGeneration
   ) {
     List<ChatMessage> prompt = isolateGeneration
-        ? this.isolatedTurn(modelText, current)
-        : this.transcript.modelMessages(current, modelText);
+      ? this.isolatedTurn(modelText, current)
+      : this.transcript.modelMessages(current, modelText);
     if (prompt.isEmpty()) {
       throw new IllegalStateException("chat filters left no message for the model");
     }
@@ -863,8 +863,8 @@ public final class ChatSession {
    * message is still stored and its model flag is open.
    */
   private List<ChatMessage> isolatedTurn(
-      final String modelUserText,
-      final ChatTranscript.Entry current
+    final String modelUserText,
+    final ChatTranscript.Entry current
   ) {
     List<ChatMessage> turn = new ArrayList<>();
     for (ChatMessage message : this.llm.newConversation()) {
@@ -873,8 +873,8 @@ public final class ChatSession {
       }
     }
     if (current != null
-        && this.transcript.contains(current)
-        && this.transcript.admit(current.message()).sendToModel()) {
+      && this.transcript.contains(current)
+      && this.transcript.admit(current.message()).sendToModel()) {
       turn.add(ChatMessage.user(modelUserText));
     }
     return turn;
@@ -913,17 +913,17 @@ public final class ChatSession {
    * token ids already stored for that exact text.
    */
   private void truncateToTokenBudget(
-      final boolean enableThinking,
-      final ThinkTags tags,
-      final ChatTranscript.Entry current,
-      final String modelText
+    final boolean enableThinking,
+    final ThinkTags tags,
+    final ChatTranscript.Entry current,
+    final String modelText
   ) {
     int budget = ChatMessages.promptTokenBudget(
       this.llm.config().maxModelLen(), this.samplingParams.maxTokens());
     int minKeep = this.transcript.firstRole() == ChatRole.SYSTEM ? 2 : 1;
     while (this.transcript.size() > minKeep
-        && this.promptTokenIds(
-        this.transcript.modelMessages(current, modelText), enableThinking, tags).size() > budget) {
+      && this.promptTokenIds(
+      this.transcript.modelMessages(current, modelText), enableThinking, tags).size() > budget) {
       int sizeBeforeDrop = this.transcript.size();
       this.transcript.dropOldest();
       if (this.transcript.size() == sizeBeforeDrop) {

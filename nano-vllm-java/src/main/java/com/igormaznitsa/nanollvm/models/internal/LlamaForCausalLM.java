@@ -125,13 +125,16 @@ public record LlamaForCausalLM(LlamaModel model, ParallelLMHead lmHead) implemen
       float scaling = (float) Math.pow(headDim, -0.5);
       String p = selfAttn(layerIndex);
       Tensor qkvWeight = weights.require(p + QKV_PROJ_WEIGHT);
-      Linear.Qkv qkvProj = config.attentionBias()
-        ? new Linear.Qkv(qkvWeight, Tensor.zeros(qkvWeight.size(0)))
+      Tensor qkvBiasTensor = config.attentionBias()
+        ? weights.find(p + "qkv_proj.bias").orElse(null)
+        : null;
+      Linear.Qkv qkvProj = qkvBiasTensor != null
+        ? new Linear.Qkv(qkvWeight, qkvBiasTensor)
         : new Linear.Qkv(qkvWeight);
       return new LlamaAttention(
         qkvProj,
         new Linear.Row(weights.require(p + O_PROJ_WEIGHT)),
-        ropes.get(headDim, headDim, config.maxPositionEmbeddings(), ropeTheta(config)),
+        WeightLayers.rope(ropes, config, headDim, ropeTheta(config)),
         new Attention(numHeads, headDim, scaling, numKvHeads, layerIndex),
         numHeads,
         numKvHeads,

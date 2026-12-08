@@ -29,13 +29,12 @@ final class TornadoQwen3LayerKernels {
       float energy = 0f;
       for (int i = 0; i < n; i++) {
         float value = useResidual == 0 ? x[i] : x[i] + residual[i];
-        stream[i] = useResidual == 0 ? x[i] : value;
+        stream[i] = value;
         energy += value * value;
       }
       float inv = 1f / (float) Math.sqrt(energy / (float) n + epsilon);
       for (int i = 0; i < n; i++) {
-        float value = useResidual == 0 ? x[i] : x[i] + residual[i];
-        normed[i] = value * inv * weight[i];
+        normed[i] = stream[i] * inv * weight[i];
       }
     }
   }

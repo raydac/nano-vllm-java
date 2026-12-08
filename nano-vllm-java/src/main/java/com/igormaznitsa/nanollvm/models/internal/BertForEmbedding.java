@@ -8,6 +8,11 @@ import static com.igormaznitsa.nanollvm.models.internal.WeightNames.GGUF_TOKEN_E
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.GGUF_TOKEN_EMBD_NORM_BIAS;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.GGUF_TOKEN_TYPES;
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ggufBlk;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.beginLayer;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.bind;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.endLayer;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.releaseUnless;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.unbind;
 import static java.util.Objects.requireNonNull;
 
 import com.igormaznitsa.nanollvm.internal.Context;
@@ -16,10 +21,10 @@ import com.igormaznitsa.nanollvm.layers.Linear;
 import com.igormaznitsa.nanollvm.layers.Norms.LayerNorm;
 import com.igormaznitsa.nanollvm.layers.VocabParallelEmbedding;
 import com.igormaznitsa.nanollvm.llm.Config;
+import com.igormaznitsa.nanollvm.tensor.ActivationWorkspace;
 import com.igormaznitsa.nanollvm.tensor.MatmulRuntime;
 import com.igormaznitsa.nanollvm.tensor.Ops;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
-
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -80,18 +85,19 @@ public final class BertForEmbedding implements EmbeddingEncoder {
   private static float[] meanPool(final Tensor hidden) {
     int seq = hidden.size(0);
     int dim = hidden.size(1);
-    float[] out = new float[dim];
+    double[] sum = new double[dim];
     float[] data = hidden.data();
     int off = hidden.offset();
-    float inv = 1f / seq;
     for (int i = 0; i < seq; i++) {
       int row = off + i * dim;
       for (int d = 0; d < dim; d++) {
-        out[d] += data[row + d];
+        sum[d] += data[row + d];
       }
     }
+    double inv = 1.0 / seq;
+    float[] out = new float[dim];
     for (int d = 0; d < dim; d++) {
-      out[d] *= inv;
+      out[d] = (float) (sum[d] * inv);
     }
     return out;
   }
@@ -132,23 +138,35 @@ public final class BertForEmbedding implements EmbeddingEncoder {
     MatmulRuntime matmul = runtime == null ? MatmulRuntime.sequential() : runtime;
     Context context = new Context();
     context.bindMatmul(matmul);
+    ActivationWorkspace workspace = new ActivationWorkspace();
+    bind(workspace);
+    try {
+      beginLayer();
+      Tensor ids = idsAsFloat(tokenIds);
+      Tensor positions = positionIds(tokenIds.length);
+      Tensor typeIds = Tensor.zeros(tokenIds.length);
 
-    Tensor ids = idsAsFloat(tokenIds);
-    Tensor positions = positionIds(tokenIds.length);
-    Tensor typeIds = Tensor.zeros(tokenIds.length);
+      Tensor hidden = Ops.add(
+        Ops.add(
+          this.tokenEmbed.forward(ids, context),
+          this.positionEmbed.forward(positions, context)),
+        this.tokenTypeEmbed.forward(typeIds, context));
+      hidden = this.embedNorm.forward(hidden);
+      endLayer(hidden);
 
-    Tensor hidden = Ops.add(
-      Ops.add(
-        this.tokenEmbed.forward(ids, context),
-        this.positionEmbed.forward(positions, context)),
-      this.tokenTypeEmbed.forward(typeIds, context));
-    hidden = this.embedNorm.forward(hidden);
+      for (BertBlock block : this.blocks) {
+        beginLayer();
+        Tensor next = block.forward(hidden, context);
+        endLayer(next);
+        releaseUnless(hidden, next);
+        hidden = next;
+      }
 
-    for (BertBlock block : this.blocks) {
-      hidden = block.forward(hidden, context);
+      return l2Normalize(meanPool(hidden));
+    } finally {
+      workspace.recycleAll();
+      unbind();
     }
-
-    return l2Normalize(meanPool(hidden));
   }
 
   private record BertBlock(

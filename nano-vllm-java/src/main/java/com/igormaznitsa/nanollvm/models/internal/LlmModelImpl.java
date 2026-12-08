@@ -269,6 +269,22 @@ public final class LlmModelImpl extends LlmModel {
     return bag.hasPacked() ? "packed" : "dense";
   }
 
+  private static String causalMisuse(final LlmModelImpl model) {
+    if (model.vision.get() != null) {
+      return ModelSupport.visionEngineMisuseMessage(model.architectureName());
+    }
+    if (model.classifier.get() != null) {
+      return ModelSupport.classificationEngineMisuseMessage(model.architectureName());
+    }
+    if (model.synthesis.get() != null) {
+      return ModelSupport.synthesisEngineMisuseMessage(model.architectureName());
+    }
+    if (model.speech.get() != null) {
+      return ModelSupport.speechEngineMisuseMessage(model.architectureName());
+    }
+    return ModelSupport.chatMisuseMessage(model.architectureName());
+  }
+
   @Override
   public Path path() {
     this.assertNotClosed();
@@ -313,22 +329,6 @@ public final class LlmModelImpl extends LlmModel {
       return Optional.empty();
     }
     return Optional.of(LlmOptionalData.cast(key, data.get(key.id())));
-  }
-
-  private static String causalMisuse(final LlmModelImpl model) {
-    if (model.vision.get() != null) {
-      return ModelSupport.visionEngineMisuseMessage(model.architectureName());
-    }
-    if (model.classifier.get() != null) {
-      return ModelSupport.classificationEngineMisuseMessage(model.architectureName());
-    }
-    if (model.synthesis.get() != null) {
-      return ModelSupport.synthesisEngineMisuseMessage(model.architectureName());
-    }
-    if (model.speech.get() != null) {
-      return ModelSupport.speechEngineMisuseMessage(model.architectureName());
-    }
-    return ModelSupport.chatMisuseMessage(model.architectureName());
   }
 
   @Override

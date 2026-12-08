@@ -58,13 +58,13 @@ final class CorpusLoader {
     requireNonNull(document, "document");
     requireNonNull(options, "options");
     return Chunking.split(
-        document.id(),
-        document.source(),
-        document.text(),
-        options.maxChunkChars(),
-        options.chunkOverlap(),
-        options.preprocess(),
-        options.atomicSentences());
+      document.id(),
+      document.source(),
+      document.text(),
+      options.maxChunkChars(),
+      options.chunkOverlap(),
+      options.preprocess(),
+      options.atomicSentences());
   }
 
   private static ClassLoader defaultClassLoader() {
@@ -403,8 +403,8 @@ final class CorpusLoader {
     private List<TextChunk> cut(final String id, final String source, final String body) {
       if (this.splitter == null) {
         return Chunking.split(
-            id, source, body, this.maxChunkChars, this.chunkOverlap,
-            this.preprocess, this.atomicSentences);
+          id, source, body, this.maxChunkChars, this.chunkOverlap,
+          this.preprocess, this.atomicSentences);
       }
       return this.accept(this.splitter.split(new RagDocument(id, source, body)));
     }

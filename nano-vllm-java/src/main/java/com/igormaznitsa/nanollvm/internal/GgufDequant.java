@@ -96,6 +96,8 @@ public final class GgufDequant {
   public static final int BLOCK_TQ1_0 = 2 + QK_K / 64 + (QK_K - 4 * QK_K / 64) / 5;
   public static final int BLOCK_TQ2_0 = 2 + QK_K / 4;
 
+  private static final float[] I2S_TRIT = {-1f, 0f, 1f, 0f};
+
   private GgufDequant() {
   }
 
@@ -274,34 +276,317 @@ public final class GgufDequant {
   }
 
   private static void dequantizeI2s(
-      final byte[] packed,
-      final int numel,
-      final int elemStart,
-      final int elemCount,
-      final float[] dst,
-      final int dstOff
+    final byte[] packed,
+    final int numel,
+    final int elemStart,
+    final int elemCount,
+    final float[] dst,
+    final int dstOff
   ) {
     int packedBytes = numel / 4;
     if (packed.length < packedBytes + 4) {
       throw new IllegalArgumentException("I2_S buffer is missing its scale tail");
     }
     float scale = Float.intBitsToFloat(i32LE(packed, packedBytes));
-    for (int i = 0; i < elemCount; i++) {
-      dst[dstOff + i] = i2sTrit(packed, elemStart + i) * scale;
+    int elem = elemStart;
+    int remaining = elemCount;
+    int out = dstOff;
+    while (remaining > 0) {
+      int block = elem / QK_I2_S;
+      int within = elem - block * QK_I2_S;
+      int byteBase = block * 32;
+      if (within == 0 && remaining >= QK_I2_S) {
+        for (int g = 0; g < 32; g++) {
+          int b = packed[byteBase + g] & 0xFF;
+          dst[out + g] = I2S_TRIT[(b >>> 6) & 3] * scale;
+          dst[out + 32 + g] = I2S_TRIT[(b >>> 4) & 3] * scale;
+          dst[out + 64 + g] = I2S_TRIT[(b >>> 2) & 3] * scale;
+          dst[out + 96 + g] = I2S_TRIT[b & 3] * scale;
+        }
+        elem += QK_I2_S;
+        out += QK_I2_S;
+        remaining -= QK_I2_S;
+      } else {
+        int group = within >>> 5;
+        int groupPos = within & 31;
+        int code = (packed[byteBase + groupPos] >>> (6 - (group << 1))) & 3;
+        dst[out++] = I2S_TRIT[code] * scale;
+        elem++;
+        remaining--;
+      }
     }
   }
 
-  private static float i2sTrit(final byte[] packed, final int index) {
-    int block = index / QK_I2_S;
-    int within = index - block * QK_I2_S;
-    int group = within / 32;
-    int groupPos = within - group * 32;
-    int code = (packed[block * 32 + groupPos] >> (6 - 2 * group)) & 3;
-    return switch (code) {
-      case 0 -> -1f;
-      case 2 -> 1f;
-      default -> 0f;
+  public static boolean supportsFusedDot(final int ggmlType) {
+    return switch (ggmlType) {
+      case TYPE_Q8_0, TYPE_Q4_0, TYPE_Q4_K, TYPE_Q6_K, TYPE_IQ4_NL,
+           TYPE_I2_S, TYPE_F16, TYPE_BF16 -> true;
+      default -> false;
     };
+  }
+
+  public static float dotRow(
+    final byte[] packed,
+    final int ggmlType,
+    final int numel,
+    final int row,
+    final int cols,
+    final float[] x,
+    final int xOff
+  ) {
+    int elemStart = Math.multiplyExact(row, cols);
+    return switch (ggmlType) {
+      case TYPE_Q8_0 -> (cols & (QK8_0 - 1)) == 0
+        ? dotQ8_0(packed, (elemStart / QK8_0) * BLOCK_Q8_0, cols / QK8_0, x, xOff)
+        : dotFallback(packed, ggmlType, numel, elemStart, cols, x, xOff);
+      case TYPE_Q4_0 -> (cols & (QK4_0 - 1)) == 0
+        ? dotQ4_0(packed, (elemStart / QK4_0) * BLOCK_Q4_0, cols / QK4_0, x, xOff)
+        : dotFallback(packed, ggmlType, numel, elemStart, cols, x, xOff);
+      case TYPE_IQ4_NL -> (cols & (QK4_NL - 1)) == 0
+        ? dotIq4Nl(packed, (elemStart / QK4_NL) * BLOCK_IQ4_NL, cols / QK4_NL, x, xOff)
+        : dotFallback(packed, ggmlType, numel, elemStart, cols, x, xOff);
+      case TYPE_Q4_K -> (cols & (QK_K - 1)) == 0
+        ? dotQ4_K(packed, (elemStart / QK_K) * BLOCK_Q4_K, cols / QK_K, x, xOff)
+        : dotFallback(packed, ggmlType, numel, elemStart, cols, x, xOff);
+      case TYPE_Q6_K -> (cols & (QK_K - 1)) == 0
+        ? dotQ6_K(packed, (elemStart / QK_K) * BLOCK_Q6_K, cols / QK_K, x, xOff)
+        : dotFallback(packed, ggmlType, numel, elemStart, cols, x, xOff);
+      case TYPE_I2_S -> (cols & (QK_I2_S - 1)) == 0 && (elemStart & (QK_I2_S - 1)) == 0
+        ? dotI2s(packed, numel, (elemStart / QK_I2_S) * 32, cols / QK_I2_S, x, xOff)
+        : dotFallback(packed, ggmlType, numel, elemStart, cols, x, xOff);
+      case TYPE_F16 -> dotF16(packed, Math.multiplyExact(elemStart, 2), cols, x, xOff);
+      case TYPE_BF16 -> dotBf16(packed, Math.multiplyExact(elemStart, 2), cols, x, xOff);
+      default -> dotFallback(packed, ggmlType, numel, elemStart, cols, x, xOff);
+    };
+  }
+
+  private static float dotFallback(
+    final byte[] packed, final int ggmlType, final int numel,
+    final int elemStart, final int cols, final float[] x, final int xOff
+  ) {
+    float[] tmp = new float[cols];
+    dequantizeRange(packed, ggmlType, numel, elemStart, cols, tmp, 0);
+    float sum = 0f;
+    for (int i = 0; i < cols; i++) {
+      sum += tmp[i] * x[xOff + i];
+    }
+    return sum;
+  }
+
+  private static float dotQ8_0(
+    final byte[] packed, final int startByte, final int blocks, final float[] x, final int xOff
+  ) {
+    float total = 0f;
+    int byteOff = startByte;
+    int xb = xOff;
+    for (int b = 0; b < blocks; b++) {
+      float d = Float.float16ToFloat((short) u16LE(packed, byteOff));
+      int qsOff = byteOff + 2;
+      float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
+      for (int j = 0; j < QK8_0; j += 4) {
+        s0 += packed[qsOff + j] * x[xb + j];
+        s1 += packed[qsOff + j + 1] * x[xb + j + 1];
+        s2 += packed[qsOff + j + 2] * x[xb + j + 2];
+        s3 += packed[qsOff + j + 3] * x[xb + j + 3];
+      }
+      total += d * ((s0 + s1) + (s2 + s3));
+      byteOff += BLOCK_Q8_0;
+      xb += QK8_0;
+    }
+    return total;
+  }
+
+  private static float dotQ4_0(
+    final byte[] packed, final int startByte, final int blocks, final float[] x, final int xOff
+  ) {
+    float total = 0f;
+    int byteOff = startByte;
+    int xb = xOff;
+    for (int b = 0; b < blocks; b++) {
+      float d = Float.float16ToFloat((short) u16LE(packed, byteOff));
+      int qsOff = byteOff + 2;
+      float s0 = 0f, s1 = 0f;
+      for (int j = 0; j < 16; j++) {
+        int qs = packed[qsOff + j] & 0xFF;
+        s0 += ((qs & 0x0F) - 8) * x[xb + j];
+        s1 += ((qs >>> 4) - 8) * x[xb + j + 16];
+      }
+      total += d * (s0 + s1);
+      byteOff += BLOCK_Q4_0;
+      xb += QK4_0;
+    }
+    return total;
+  }
+
+  private static float dotIq4Nl(
+    final byte[] packed, final int startByte, final int blocks, final float[] x, final int xOff
+  ) {
+    float total = 0f;
+    int byteOff = startByte;
+    int xb = xOff;
+    byte[] table = GgufIqTables.kvalues_iq4nl;
+    for (int b = 0; b < blocks; b++) {
+      float d = Float.float16ToFloat((short) u16LE(packed, byteOff));
+      int qsOff = byteOff + 2;
+      float s0 = 0f, s1 = 0f;
+      for (int j = 0; j < 16; j++) {
+        int qs = packed[qsOff + j] & 0xFF;
+        s0 += table[qs & 0x0F] * x[xb + j];
+        s1 += table[qs >>> 4] * x[xb + j + 16];
+      }
+      total += d * (s0 + s1);
+      byteOff += BLOCK_IQ4_NL;
+      xb += QK4_NL;
+    }
+    return total;
+  }
+
+  private static float dotQ4_K(
+    final byte[] packed, final int startByte, final int blocks, final float[] x, final int xOff
+  ) {
+    float total = 0f;
+    int byteOff = startByte;
+    int xb = xOff;
+    for (int b = 0; b < blocks; b++) {
+      float d = Float.float16ToFloat((short) u16LE(packed, byteOff));
+      float min = Float.float16ToFloat((short) u16LE(packed, byteOff + 2));
+      int scalesOff = byteOff + 4;
+      int qsOff = byteOff + 16;
+      int qOff = 0;
+      int is = 0;
+      for (int j = 0; j < QK_K; j += 64) {
+        float d1 = d * scaleMinK4(is, packed, scalesOff);
+        float m1 = min * scaleMinK4Min(is, packed, scalesOff);
+        float d2 = d * scaleMinK4(is + 1, packed, scalesOff);
+        float m2 = min * scaleMinK4Min(is + 1, packed, scalesOff);
+        float sumQ1 = 0f, sumX1 = 0f, sumQ2 = 0f, sumX2 = 0f;
+        int qBase = qsOff + qOff;
+        for (int l = 0; l < 32; l++) {
+          int qs = packed[qBase + l] & 0xFF;
+          float xv1 = x[xb + l];
+          float xv2 = x[xb + 32 + l];
+          sumQ1 += (qs & 0x0F) * xv1;
+          sumX1 += xv1;
+          sumQ2 += (qs >>> 4) * xv2;
+          sumX2 += xv2;
+        }
+        total += (d1 * sumQ1 - m1 * sumX1) + (d2 * sumQ2 - m2 * sumX2);
+        qOff += 32;
+        xb += 64;
+        is += 2;
+      }
+      byteOff += BLOCK_Q4_K;
+    }
+    return total;
+  }
+
+  private static float dotQ6_K(
+    final byte[] packed, final int startByte, final int blocks, final float[] x, final int xOff
+  ) {
+    float total = 0f;
+    int byteOff = startByte;
+    int xb = xOff;
+    for (int b = 0; b < blocks; b++) {
+      int qhOff = byteOff + QK_K / 2;
+      int scOff = byteOff + QK_K / 2 + QK_K / 4;
+      float d = Float.float16ToFloat((short) u16LE(packed, scOff + QK_K / 16));
+      int ql = 0;
+      int qh = 0;
+      int sc = 0;
+      for (int block = 0; block < QK_K; block += 128) {
+        for (int half = 0; half < 2; half++) {
+          int lStart = half * 16;
+          int lEnd = lStart + 16;
+          float s1 = 0f, s2 = 0f, s3 = 0f, s4 = 0f;
+          for (int l = lStart; l < lEnd; l++) {
+            int ql0 = packed[byteOff + ql + l] & 0xFF;
+            int ql1 = packed[byteOff + ql + l + 32] & 0xFF;
+            int qhv = packed[qhOff + qh + l] & 0xFF;
+            int q1 = ((ql0 & 0x0F) | ((qhv & 3) << 4)) - 32;
+            int q2 = ((ql1 & 0x0F) | (((qhv >>> 2) & 3) << 4)) - 32;
+            int q3 = ((ql0 >>> 4) | (((qhv >>> 4) & 3) << 4)) - 32;
+            int q4 = ((ql1 >>> 4) | (((qhv >>> 6) & 3) << 4)) - 32;
+            s1 += q1 * x[xb + l];
+            s2 += q2 * x[xb + l + 32];
+            s3 += q3 * x[xb + l + 64];
+            s4 += q4 * x[xb + l + 96];
+          }
+          int scBase = scOff + sc + half;
+          total += d * (
+            packed[scBase] * s1
+              + packed[scBase + 2] * s2
+              + packed[scBase + 4] * s3
+              + packed[scBase + 6] * s4);
+        }
+        xb += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+      }
+      byteOff += BLOCK_Q6_K;
+    }
+    return total;
+  }
+
+  private static float dotI2s(
+    final byte[] packed, final int numel, final int startByte, final int blocks,
+    final float[] x, final int xOff
+  ) {
+    int packedBytes = numel / 4;
+    float scale = Float.intBitsToFloat(i32LE(packed, packedBytes));
+    float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
+    int byteOff = startByte;
+    int xb = xOff;
+    for (int b = 0; b < blocks; b++) {
+      for (int g = 0; g < 32; g++) {
+        int code = packed[byteOff + g] & 0xFF;
+        s0 += I2S_TRIT[(code >>> 6) & 3] * x[xb + g];
+        s1 += I2S_TRIT[(code >>> 4) & 3] * x[xb + 32 + g];
+        s2 += I2S_TRIT[(code >>> 2) & 3] * x[xb + 64 + g];
+        s3 += I2S_TRIT[code & 3] * x[xb + 96 + g];
+      }
+      byteOff += 32;
+      xb += QK_I2_S;
+    }
+    return ((s0 + s1) + (s2 + s3)) * scale;
+  }
+
+  private static float dotF16(
+    final byte[] packed, final int startByte, final int cols, final float[] x, final int xOff
+  ) {
+    float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
+    int i = 0;
+    for (; i + 4 <= cols; i += 4) {
+      int b = startByte + i * 2;
+      s0 += Float.float16ToFloat((short) u16LE(packed, b)) * x[xOff + i];
+      s1 += Float.float16ToFloat((short) u16LE(packed, b + 2)) * x[xOff + i + 1];
+      s2 += Float.float16ToFloat((short) u16LE(packed, b + 4)) * x[xOff + i + 2];
+      s3 += Float.float16ToFloat((short) u16LE(packed, b + 6)) * x[xOff + i + 3];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+    for (; i < cols; i++) {
+      sum += Float.float16ToFloat((short) u16LE(packed, startByte + i * 2)) * x[xOff + i];
+    }
+    return sum;
+  }
+
+  private static float dotBf16(
+    final byte[] packed, final int startByte, final int cols, final float[] x, final int xOff
+  ) {
+    float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
+    int i = 0;
+    for (; i + 4 <= cols; i += 4) {
+      int b = startByte + i * 2;
+      s0 += Float.intBitsToFloat(u16LE(packed, b) << 16) * x[xOff + i];
+      s1 += Float.intBitsToFloat(u16LE(packed, b + 2) << 16) * x[xOff + i + 1];
+      s2 += Float.intBitsToFloat(u16LE(packed, b + 4) << 16) * x[xOff + i + 2];
+      s3 += Float.intBitsToFloat(u16LE(packed, b + 6) << 16) * x[xOff + i + 3];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+    for (; i < cols; i++) {
+      sum += Float.intBitsToFloat(u16LE(packed, startByte + i * 2) << 16) * x[xOff + i];
+    }
+    return sum;
   }
 
   private static void dequantizeBlockedRange(
@@ -631,24 +916,15 @@ public final class GgufDequant {
     int scalesOff = qsOff + QK_K / 4;
     float dAll = Float.float16ToFloat((short) u16LE(packed, scalesOff + 12));
 
-    int[] aux = new int[4];
-    for (int i = 0; i < 3; i++) {
-      aux[i] = i32LE(packed, scalesOff + i * 4);
-    }
+    int raw0 = i32LE(packed, scalesOff);
+    int raw1 = i32LE(packed, scalesOff + 4);
+    int tmp = i32LE(packed, scalesOff + 8);
     final int kmask1 = 0x03030303;
     final int kmask2 = 0x0f0f0f0f;
-    int tmp = aux[2];
-    aux[2] = ((aux[0] >>> 4) & kmask2) | (((tmp >>> 4) & kmask1) << 4);
-    aux[3] = ((aux[1] >>> 4) & kmask2) | (((tmp >>> 6) & kmask1) << 4);
-    aux[0] = (aux[0] & kmask2) | ((tmp & kmask1) << 4);
-    aux[1] = (aux[1] & kmask2) | (((tmp >>> 2) & kmask1) << 4);
-    byte[] scales = new byte[16];
-    for (int i = 0; i < 4; i++) {
-      scales[i * 4] = (byte) (aux[i] & 0xFF);
-      scales[i * 4 + 1] = (byte) ((aux[i] >>> 8) & 0xFF);
-      scales[i * 4 + 2] = (byte) ((aux[i] >>> 16) & 0xFF);
-      scales[i * 4 + 3] = (byte) ((aux[i] >>> 24) & 0xFF);
-    }
+    int a0 = (raw0 & kmask2) | ((tmp & kmask1) << 4);
+    int a1 = (raw1 & kmask2) | (((tmp >>> 2) & kmask1) << 4);
+    int a2 = ((raw0 >>> 4) & kmask2) | (((tmp >>> 4) & kmask1) << 4);
+    int a3 = ((raw1 >>> 4) & kmask2) | (((tmp >>> 6) & kmask1) << 4);
 
     int y = dstOff;
     int qBase = qsOff;
@@ -657,13 +933,15 @@ public final class GgufDequant {
     for (int n = 0; n < QK_K; n += 128) {
       int shift = 0;
       for (int j = 0; j < 4; j++) {
-        float dl = dAll * (scales[is++] - 32);
+        int s0 = q3kScaleByte(a0, a1, a2, a3, is++);
+        float dl = dAll * (s0 - 32);
         for (int l = 0; l < 16; l++) {
           int q = (packed[qBase + l] >> shift) & 3;
           int hm = (packed[byteOff + l] & m) != 0 ? 0 : 4;
           dst[y++] = dl * (q - hm);
         }
-        dl = dAll * (scales[is++] - 32);
+        int s1 = q3kScaleByte(a0, a1, a2, a3, is++);
+        dl = dAll * (s1 - 32);
         for (int l = 0; l < 16; l++) {
           int q = (packed[qBase + 16 + l] >> shift) & 3;
           int hm = (packed[byteOff + 16 + l] & m) != 0 ? 0 : 4;
@@ -674,6 +952,18 @@ public final class GgufDequant {
       }
       qBase += 32;
     }
+  }
+
+  private static int q3kScaleByte(
+    final int a0, final int a1, final int a2, final int a3, final int index
+  ) {
+    int word = switch (index >>> 2) {
+      case 0 -> a0;
+      case 1 -> a1;
+      case 2 -> a2;
+      default -> a3;
+    };
+    return (word >>> ((index & 3) << 3)) & 0xFF;
   }
 
   private static void dequantOneIq4Nl(

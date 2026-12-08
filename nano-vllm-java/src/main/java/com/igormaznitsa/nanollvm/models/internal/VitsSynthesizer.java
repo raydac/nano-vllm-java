@@ -30,6 +30,8 @@ final class VitsSynthesizer {
   private static final float SPLINE_MIN_DERIVATIVE = 1e-3f;
   private static final float SPLINE_TAIL_BOUND = 5f;
 
+  private static final ThreadLocal<Boolean> IDENTITY_MASK = new ThreadLocal<>();
+
   private final WeightBag weights;
   private final Tensor embedding;
   private final int hiddenChannels;
@@ -39,7 +41,6 @@ final class VitsSynthesizer {
   private final Duration duration;
   private final List<Coupling> couplings;
   private final Generator generator;
-  private boolean identityMask;
 
   VitsSynthesizer(final Config.HfConfig config, final WeightBag weights) {
     this.weights = requireNonNull(weights, "weights");
@@ -259,7 +260,7 @@ final class VitsSynthesizer {
     final Kernels kernels,
     final Random random
   ) {
-    this.identityMask = true;
+    IDENTITY_MASK.set(Boolean.TRUE);
     try {
       Encoded encoded = this.encode(phonemeIds, kernels);
       Tensor logw =
@@ -280,7 +281,7 @@ final class VitsSynthesizer {
       }
       return this.toMono(this.generator.forward(z, kernels));
     } finally {
-      this.identityMask = false;
+      IDENTITY_MASK.remove();
     }
   }
 
@@ -387,11 +388,12 @@ final class VitsSynthesizer {
     int mOff = mean.offset();
     int lOff = logs.offset();
     int maskOff = mask.offset();
+    boolean identity = Boolean.TRUE.equals(IDENTITY_MASK.get());
     for (int c = 0; c < channels; c++) {
       for (int t = 0; t < time; t++) {
         int i = c * time + t;
         float n = (float) random.nextGaussian() * noiseScale;
-        float maskValue = this.identityMask ? 1f : md[maskOff + t];
+        float maskValue = identity ? 1f : md[maskOff + t];
         d[i] = (m[mOff + i] + n * (float) Math.exp(l[lOff + i])) * maskValue;
       }
     }
@@ -451,7 +453,7 @@ final class VitsSynthesizer {
   }
 
   Tensor mulMask(final Tensor x, final Tensor mask) {
-    if (this.identityMask) {
+    if (Boolean.TRUE.equals(IDENTITY_MASK.get())) {
       return x;
     }
     int channels = x.size(0);

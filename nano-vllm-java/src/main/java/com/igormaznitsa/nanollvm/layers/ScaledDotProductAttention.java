@@ -116,11 +116,11 @@ public final class ScaledDotProductAttention {
     if (this.causal && kvLen < queryStartPosition + qLen) {
       throw new IllegalArgumentException("causal attention requires kvLen >= query end");
     }
-    Tensor out = Tensor.zeros(qLen, width);
+    Tensor out = Tensor.uninitialized(qLen, width);
     MatmulRuntime runtime = context != null && context.matmul() != null
       ? context.matmul()
       : MatmulRuntime.sequential();
-    if (kvLen >= MATMUL_KEYS) {
+    if (qLen >= 4 && kvLen >= MATMUL_KEYS) {
       this.attendByMatmul(q, k, v, out, qLen, kvLen, width, queryStartPosition, runtime);
       return out;
     }
@@ -135,6 +135,70 @@ public final class ScaledDotProductAttention {
       (start, end) -> this.attendJobs(
         start, end, q, k, v, out, qLen, kvLen, width, queryStartPosition));
     return out;
+  }
+
+  public Tensor forwardPrepacked(
+    final Tensor q,
+    final float[][] packedKeys,
+    final float[][] transposedValues,
+    final int kvLen,
+    final Context context
+  ) {
+    requireNonNull(q, "q");
+    requireNonNull(packedKeys, "packedKeys");
+    requireNonNull(transposedValues, "transposedValues");
+    int qLen = q.size(0);
+    int width = this.numHeads * this.headDim;
+    Tensor out = Tensor.uninitialized(qLen, width);
+    MatmulRuntime runtime = context != null && context.matmul() != null
+      ? context.matmul()
+      : MatmulRuntime.sequential();
+    float[] qd = q.data();
+    int qOff = q.offset();
+    float[] od = out.data();
+    int dim = this.headDim;
+    runtime.parallelRanges(this.numHeads, (start, end) -> {
+      float[] query = new float[qLen * dim];
+      float[] scores = new float[qLen * kvLen];
+      float[] mixed = new float[qLen * dim];
+      for (int head = start; head < end; head++) {
+        int headBase = head * dim;
+        this.packHead(qd, qOff, query, qLen, width, headBase);
+        runtime.linear(query, 0, packedKeys[head], 0, null, scores, 0, qLen, dim, kvLen);
+        this.softmaxScores(scores, qLen, kvLen, 0);
+        runtime.linear(scores, 0, transposedValues[head], 0, null, mixed, 0, qLen, kvLen, dim);
+        this.writeHead(mixed, od, qLen, width, headBase);
+      }
+    });
+    return out;
+  }
+
+  public float[][] packHeads(final Tensor source) {
+    int rows = source.size(0);
+    int width = this.numHeads * this.headDim;
+    float[] data = source.data();
+    int off = source.offset();
+    float[][] packed = new float[this.numHeads][];
+    for (int head = 0; head < this.numHeads; head++) {
+      float[] buf = new float[rows * this.headDim];
+      this.packHead(data, off, buf, rows, width, head * this.headDim);
+      packed[head] = buf;
+    }
+    return packed;
+  }
+
+  public float[][] transposeHeads(final Tensor source) {
+    int rows = source.size(0);
+    int width = this.numHeads * this.headDim;
+    float[] data = source.data();
+    int off = source.offset();
+    float[][] transposed = new float[this.numHeads][];
+    for (int head = 0; head < this.numHeads; head++) {
+      float[] buf = new float[this.headDim * rows];
+      this.transposeValue(data, off, buf, rows, width, head * this.headDim);
+      transposed[head] = buf;
+    }
+    return transposed;
   }
 
   private void attendByMatmul(
@@ -210,8 +274,8 @@ public final class ScaledDotProductAttention {
 
   private boolean usesVectorSoftmax(final int lastKey, final int kvLen) {
     return lastKey == kvLen - 1
-        && FloatKernelsFactory.isVectorApiAvailable()
-        && this.vectorRowFits(kvLen);
+      && FloatKernelsFactory.isVectorApiAvailable()
+      && this.vectorRowFits(kvLen);
   }
 
   private boolean vectorRowFits(final int kvLen) {

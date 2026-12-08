@@ -103,6 +103,60 @@ public final class VectorMath {
     KERNELS.tanhSoftcap(src, srcOff, cap, dst, dstOff, n);
   }
 
+  public static void sigmoidMul(
+    final float[] values, final int valOff, final float[] gate, final int gateOff,
+    final float[] dst, final int dstOff, final int n
+  ) {
+    KERNELS.sigmoidMul(values, valOff, gate, gateOff, dst, dstOff, n);
+  }
+
+  public static void layerNormRow(
+    final float[] src, final int srcOff,
+    final float[] weight, final int wOff,
+    final float[] bias, final int bOff,
+    final float eps,
+    final float[] dst, final int dstOff,
+    final int n
+  ) {
+    KERNELS.layerNormRow(src, srcOff, weight, wOff, bias, bOff, eps, dst, dstOff, n);
+  }
+
+  public static void softmaxRow(
+    final float[] src, final int srcOff,
+    final float[] dst, final int dstOff,
+    final int n
+  ) {
+    KERNELS.softmaxRow(src, srcOff, dst, dstOff, n);
+  }
+
+  public static void ropePair(
+    final float[] in, final int inOff,
+    final float[] cosSin, final int cBase,
+    final float[] out, final int outOff,
+    final int pairs
+  ) {
+    KERNELS.ropePair(in, inOff, cosSin, cBase, out, outOff, pairs);
+  }
+
+  public static void scaleAndAxpy(
+    final float[] state, final int stateOff,
+    final float decayScale, final float keyVal,
+    final float[] predicted, final int predOff,
+    final int n
+  ) {
+    KERNELS.scaleAndAxpy(state, stateOff, decayScale, keyVal, predicted, predOff, n);
+  }
+
+  public static void rank1UpdateAndReadout(
+    final float[] state, final int stateOff,
+    final float keyVal, final float[] delta, final int deltaOff,
+    final float queryVal, final float[] out, final int outOff,
+    final int n
+  ) {
+    KERNELS.rank1UpdateAndReadout(
+      state, stateOff, keyVal, delta, deltaOff, queryVal, out, outOff, n);
+  }
+
   public static boolean rmsNormRows(
     final float[] src, final int srcOff,
     final float[] weight, final int weightOff,

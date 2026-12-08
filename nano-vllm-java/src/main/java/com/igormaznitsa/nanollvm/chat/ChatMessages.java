@@ -155,6 +155,6 @@ public final class ChatMessages {
     IntStream.range(0, history.size())
       .filter(i -> history.get(i).role() == ChatRole.ASSISTANT
         && match.test(history.get(i).content()))
-        .forEach(i -> history.set(i, ChatMessage.assistant(text)));
+      .forEach(i -> history.set(i, ChatMessage.assistant(text)));
   }
 }

@@ -101,7 +101,7 @@ public final class GroupedEncoderAttention {
       throw new IllegalArgumentException("key/value shape must be [seq, numKvHeads, headDim]");
     }
 
-    Tensor out = Tensor.zeros(seq, this.numHeads, this.headDim);
+    Tensor out = Tensor.uninitialized(seq, this.numHeads, this.headDim);
     int work = this.numHeads * seq;
     MatmulRuntime runtime = context != null && context.matmul() != null
       ? context.matmul()
@@ -140,35 +140,25 @@ public final class GroupedEncoderAttention {
       int token = job % seq;
       int kvHead = head / this.repeats;
       int queryAt = queryOff + token * queryWidth + head * this.headDim;
-      int from = this.causal || this.windowExclusive <= 0
+      int from = this.windowExclusive <= 0
         ? 0
         : Math.max(0, token - (this.windowExclusive - 1));
       int to = this.causal
         ? token + 1
         : (this.windowExclusive <= 0 ? seq : Math.min(seq, token + this.windowExclusive));
-      float max = Float.NEGATIVE_INFINITY;
+      int count = to - from;
       for (int keyIndex = from; keyIndex < to; keyIndex++) {
-        float score = VectorMath.dot(
+        scores[keyIndex - from] = VectorMath.dot(
           queries, queryAt,
           keys, keyOff + keyIndex * kvWidth + kvHead * this.headDim,
           this.headDim) * this.scale;
-        scores[keyIndex] = score;
-        if (score > max) {
-          max = score;
-        }
       }
-      float sum = 0f;
-      for (int keyIndex = from; keyIndex < to; keyIndex++) {
-        float weight = (float) Math.exp(scores[keyIndex] - max);
-        scores[keyIndex] = weight;
-        sum += weight;
-      }
-      float inv = 1f / sum;
+      VectorMath.softmaxRow(scores, 0, scores, 0, count);
       int outAt = token * queryWidth + head * this.headDim;
       Arrays.fill(dest, outAt, outAt + this.headDim, 0f);
       for (int keyIndex = from; keyIndex < to; keyIndex++) {
         VectorMath.axpy(
-          dest, outAt, scores[keyIndex] * inv,
+          dest, outAt, scores[keyIndex - from],
           values, valueOff + keyIndex * kvWidth + kvHead * this.headDim,
           this.headDim);
       }

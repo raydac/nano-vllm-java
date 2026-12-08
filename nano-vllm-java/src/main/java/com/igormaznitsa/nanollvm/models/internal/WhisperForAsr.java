@@ -1,6 +1,11 @@
 package com.igormaznitsa.nanollvm.models.internal;
 
 import static com.igormaznitsa.nanollvm.models.internal.WeightNames.ARCH_WHISPER;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.beginLayer;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.bind;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.endLayer;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.releaseUnless;
+import static com.igormaznitsa.nanollvm.tensor.ActivationWorkspace.unbind;
 import static java.util.Objects.requireNonNull;
 
 import com.igormaznitsa.nanollvm.internal.Context;
@@ -11,6 +16,7 @@ import com.igormaznitsa.nanollvm.layers.ScaledDotProductAttention;
 import com.igormaznitsa.nanollvm.layers.VocabParallelEmbedding;
 import com.igormaznitsa.nanollvm.llm.Config;
 import com.igormaznitsa.nanollvm.models.internal.audio.WhisperLogMel;
+import com.igormaznitsa.nanollvm.tensor.ActivationWorkspace;
 import com.igormaznitsa.nanollvm.tensor.MatmulRuntime;
 import com.igormaznitsa.nanollvm.tensor.Ops;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
@@ -52,9 +58,8 @@ public final class WhisperForAsr implements SpeechToText {
   private final Linear.Row logitsHead;
   private final int hiddenWidth;
 
-  private boolean[] suppressMask;
-  private int suppressEot = Integer.MIN_VALUE;
-  private boolean[] languageOnlyMask;
+  private volatile CachedMask suppressCache;
+  private volatile CachedMask languageMaskCache;
 
   /**
    * Binds encoder/decoder weights. {@code config.whisper()} must be present.
@@ -293,40 +298,60 @@ public final class WhisperForAsr implements SpeechToText {
   ) {
     Context context = new Context();
     context.bindMatmul(runtime);
-    Tensor encoderHidden = this.encode(
-      WhisperLogMel.featuresAt16k(pcm16k, origin, length, this.spec.numMelBins(), runtime),
-      context);
-    List<CrossCache> memory = this.decoderBlocks.stream()
-      .map(block -> block.crossCache(encoderHidden, context))
-      .toList();
-    List<Integer> tokens = new ArrayList<>();
-    tokens.add(sot);
-    int language = langId != null
-      ? langId
-      : this.detectLanguage(tokens, memory, context, tokenizer, eot);
-    tokens.add(language);
-    tokens.add(transcribe);
-    tokens.add(noTimestamps);
+    ActivationWorkspace workspace = new ActivationWorkspace();
+    bind(workspace);
+    try {
+      Tensor encoderHidden = this.encode(
+        WhisperLogMel.featuresAt16k(pcm16k, origin, length, this.spec.numMelBins(), runtime),
+        context);
+      List<CrossCache> memory = this.decoderBlocks.stream()
+        .map(block -> block.crossCache(encoderHidden, context))
+        .toList();
+      workspace.recycleAll();
+      List<Integer> tokens = new ArrayList<>();
+      tokens.add(sot);
+      int language = langId != null
+        ? langId
+        : this.detectLanguage(tokens, memory, context, tokenizer, eot, workspace);
+      tokens.add(language);
+      tokens.add(transcribe);
+      tokens.add(noTimestamps);
 
-    List<SelfCache> selfCaches = this.newSelfCaches();
-    int next = this.prefill(tokens, memory, selfCaches, context, suppress);
-    int maxTokens = this.spec.maxTargetPositions();
-    while (tokens.size() < maxTokens && next != eot) {
-      tokens.add(next);
-      next = this.decodeStep(next, tokens.size() - 1, memory, selfCaches, context, suppress);
+      List<SelfCache> selfCaches = this.newSelfCaches();
+      int next = this.prefill(tokens, memory, selfCaches, context, suppress);
+      workspace.recycleAll();
+      int maxTokens = this.spec.maxTargetPositions();
+      while (tokens.size() < maxTokens && next != eot) {
+        tokens.add(next);
+        next = this.decodeStep(next, tokens.size() - 1, memory, selfCaches, context, suppress);
+        workspace.recycleAll();
+      }
+      return tokenizer.decode(tokens.subList(4, tokens.size()), true).strip();
+    } finally {
+      workspace.recycleAll();
+      unbind();
     }
-    return tokenizer.decode(tokens.subList(4, tokens.size()), true).strip();
   }
 
   private Tensor encode(final Tensor logMel, final Context context) {
+    beginLayer();
     Tensor hidden = Ops.gelu(this.conv1.forward(logMel, context));
     hidden = Ops.gelu(this.conv2.forward(hidden, context));
     hidden = transposeChannels(hidden);
     hidden = Ops.add(hidden, firstRows(this.encoderPositions, hidden.size(0)));
+    endLayer(hidden);
     for (EncoderBlock block : this.encoderBlocks) {
-      hidden = block.forward(hidden, context);
+      beginLayer();
+      Tensor next = block.forward(hidden, context);
+      endLayer(next);
+      releaseUnless(hidden, next);
+      hidden = next;
     }
-    return this.encoderNorm.forward(hidden);
+    beginLayer();
+    Tensor normed = this.encoderNorm.forward(hidden);
+    endLayer(normed);
+    releaseUnless(hidden, normed);
+    return normed;
   }
 
   private int detectLanguage(
@@ -334,7 +359,8 @@ public final class WhisperForAsr implements SpeechToText {
     final List<CrossCache> memory,
     final Context context,
     final Tokenizer tokenizer,
-    final int eot
+    final int eot,
+    final ActivationWorkspace workspace
   ) {
     boolean[] suppress = this.languageOnlyMask(tokenizer, eot);
     if (allSuppressed(suppress)) {
@@ -342,7 +368,9 @@ public final class WhisperForAsr implements SpeechToText {
         "tokenizer has no <|xx|> language token; pass a language");
     }
     List<SelfCache> selfCaches = this.newSelfCaches();
-    return this.prefill(prefix, memory, selfCaches, context, suppress);
+    int detected = this.prefill(prefix, memory, selfCaches, context, suppress);
+    workspace.recycleAll();
+    return detected;
   }
 
   private int prefill(
@@ -391,10 +419,9 @@ public final class WhisperForAsr implements SpeechToText {
 
   private boolean[] suppressMask(final Tokenizer tokenizer, final int eot) {
     int vocab = this.tokenEmbed.numEmbeddings();
-    if (this.suppressMask != null
-      && this.suppressEot == eot
-      && this.suppressMask.length == vocab) {
-      return this.suppressMask;
+    CachedMask cached = this.suppressCache;
+    if (cached != null && cached.eot == eot && cached.mask.length == vocab) {
+      return cached.mask;
     }
     boolean[] suppress = new boolean[vocab];
     for (int id = 0; id < vocab; id++) {
@@ -404,18 +431,15 @@ public final class WhisperForAsr implements SpeechToText {
       String piece = tokenizer.piece(id);
       suppress[id] = piece.startsWith("<|") && piece.endsWith("|>");
     }
-    this.suppressMask = suppress;
-    this.suppressEot = eot;
+    this.suppressCache = new CachedMask(eot, suppress);
     return suppress;
   }
 
   private boolean[] languageOnlyMask(final Tokenizer tokenizer, final int eot) {
     int vocab = this.tokenEmbed.numEmbeddings();
-    if (this.languageOnlyMask != null && this.languageOnlyMask.length == vocab) {
-      if (eot >= 0 && eot < vocab) {
-        this.languageOnlyMask[eot] = true;
-      }
-      return this.languageOnlyMask;
+    CachedMask cached = this.languageMaskCache;
+    if (cached != null && cached.eot == eot && cached.mask.length == vocab) {
+      return cached.mask;
     }
     boolean[] suppress = new boolean[vocab];
     Arrays.fill(suppress, true);
@@ -428,8 +452,12 @@ public final class WhisperForAsr implements SpeechToText {
     if (eot >= 0 && eot < suppress.length) {
       suppress[eot] = true;
     }
-    this.languageOnlyMask = suppress;
+    this.languageMaskCache = new CachedMask(eot, suppress);
     return suppress;
+  }
+
+  @SuppressWarnings("ArrayRecordComponent")
+  private record CachedMask(int eot, boolean[] mask) {
   }
 
   private record EncoderBlock(
@@ -526,9 +554,12 @@ public final class WhisperForAsr implements SpeechToText {
     }
 
     CrossCache crossCache(final Tensor encoderHidden, final Context context) {
+      Tensor k = this.crossK.forward(encoderHidden, context);
+      Tensor v = this.crossV.forward(encoderHidden, context);
       return new CrossCache(
-        this.crossK.forward(encoderHidden, context),
-        this.crossV.forward(encoderHidden, context));
+        this.crossAttn.packHeads(k),
+        this.crossAttn.transposeHeads(v),
+        k.size(0));
     }
 
     Tensor forward(
@@ -550,10 +581,11 @@ public final class WhisperForAsr implements SpeechToText {
       Tensor afterSelf = Ops.add(hidden, selfOut);
       Tensor crossIn = this.crossNorm.forward(afterSelf);
       Tensor crossOut = this.crossO.forward(
-        this.crossAttn.forward(
+        this.crossAttn.forwardPrepacked(
           this.crossQ.forward(crossIn, context),
-          memory.key(),
-          memory.value(),
+          memory.packedKeys(),
+          memory.transposedValues(),
+          memory.kvLen(),
           context),
         context);
       Tensor afterCross = Ops.add(afterSelf, crossOut);
@@ -563,7 +595,8 @@ public final class WhisperForAsr implements SpeechToText {
     }
   }
 
-  private record CrossCache(Tensor key, Tensor value) {
+  @SuppressWarnings("ArrayRecordComponent")
+  private record CrossCache(float[][] packedKeys, float[][] transposedValues, int kvLen) {
   }
 
   private static final class SelfCache {

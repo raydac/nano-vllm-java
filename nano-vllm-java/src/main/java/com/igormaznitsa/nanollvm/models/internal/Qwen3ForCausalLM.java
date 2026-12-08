@@ -166,13 +166,14 @@ public record Qwen3ForCausalLM(Qwen3Model model, ParallelLMHead lmHead) implemen
       boolean qkvBias = config.attentionBias();
       String p = selfAttn(layerIndex);
       Tensor qkvWeight = weights.require(p + QKV_PROJ_WEIGHT);
-      Linear.Qkv qkvProj = qkvBias
-        ? new Linear.Qkv(qkvWeight, Tensor.zeros(qkvWeight.size(0)))
+      Tensor qkvBiasTensor = qkvBias ? weights.find(p + "qkv_proj.bias").orElse(null) : null;
+      Linear.Qkv qkvProj = qkvBiasTensor != null
+        ? new Linear.Qkv(qkvWeight, qkvBiasTensor)
         : new Linear.Qkv(qkvWeight);
       return new Qwen3Attention(
         qkvProj,
         new Linear.Row(weights.require(p + O_PROJ_WEIGHT)),
-        ropes.get(headDim, headDim, config.maxPositionEmbeddings(), ropeTheta(config)),
+        WeightLayers.rope(ropes, config, headDim, ropeTheta(config)),
         new Attention(numHeads, headDim, scaling, numKvHeads, layerIndex),
         qkvBias ? null : new RMSNorm(weights.require(p + Q_NORM_WEIGHT), config.rmsNormEps()),
         qkvBias ? null : new RMSNorm(weights.require(p + K_NORM_WEIGHT), config.rmsNormEps()),

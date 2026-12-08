@@ -323,16 +323,6 @@ public final class LLM implements AutoCloseable {
     return event -> onToken.accept(event.tokenId());
   }
 
-  /**
-   * The immutable loaded model bound to this engine. Safe to share with other {@code LLM}s; this
-   * instance does not own it. Closing this engine does not unload weights.
-   *
-   * @return the model passed to the builder; never {@code null}
-   */
-  public LlmModel model() {
-    return this.model;
-  }
-
   private static String causalMisuseMessage(final LlmModel model) {
     String architecture = model.architectureName();
     if (model.isVisionModel()) {
@@ -348,6 +338,43 @@ public final class LLM implements AutoCloseable {
       return ModelSupport.synthesisEngineMisuseMessage(architecture);
     }
     return ModelSupport.chatMisuseMessage(architecture);
+  }
+
+  private static NextTokenRead logProbabilities(final Tensor logits, final int[] labelTokenIds) {
+    int vocab = logits.size(1);
+    float[] data = logits.data();
+    int base = logits.offset();
+    double max = Double.NEGATIVE_INFINITY;
+    for (int index = 0; index < vocab; index++) {
+      max = Math.max(max, data[base + index]);
+    }
+    double sumExp = 0d;
+    for (int index = 0; index < vocab; index++) {
+      sumExp += Math.exp(data[base + index] - max);
+    }
+    double logNormalizer = max + Math.log(sumExp);
+    List<Double> logProbabilities = new ArrayList<>(labelTokenIds.length);
+    double mass = 0d;
+    for (int id : labelTokenIds) {
+      if (id < 0 || id >= vocab) {
+        throw new IllegalArgumentException(
+          "label token id %d is outside the vocabulary of %d".formatted(id, vocab));
+      }
+      double logProbability = data[base + id] - logNormalizer;
+      logProbabilities.add(logProbability);
+      mass += Math.exp(logProbability);
+    }
+    return new NextTokenRead(logProbabilities, mass);
+  }
+
+  /**
+   * The immutable loaded model bound to this engine. Safe to share with other {@code LLM}s; this
+   * instance does not own it. Closing this engine does not unload weights.
+   *
+   * @return the model passed to the builder; never {@code null}
+   */
+  public LlmModel model() {
+    return this.model;
   }
 
   private void warmup() {
@@ -1226,33 +1253,6 @@ public final class LLM implements AutoCloseable {
     return this.tokenizer;
   }
 
-  private static NextTokenRead logProbabilities(final Tensor logits, final int[] labelTokenIds) {
-    int vocab = logits.size(1);
-    float[] data = logits.data();
-    int base = logits.offset();
-    double max = Double.NEGATIVE_INFINITY;
-    for (int index = 0; index < vocab; index++) {
-      max = Math.max(max, data[base + index]);
-    }
-    double sumExp = 0d;
-    for (int index = 0; index < vocab; index++) {
-      sumExp += Math.exp(data[base + index] - max);
-    }
-    double logNormalizer = max + Math.log(sumExp);
-    List<Double> logProbabilities = new ArrayList<>(labelTokenIds.length);
-    double mass = 0d;
-    for (int id : labelTokenIds) {
-      if (id < 0 || id >= vocab) {
-        throw new IllegalArgumentException(
-          "label token id %d is outside the vocabulary of %d".formatted(id, vocab));
-      }
-      double logProbability = data[base + id] - logNormalizer;
-      logProbabilities.add(logProbability);
-      mass += Math.exp(logProbability);
-    }
-    return new NextTokenRead(logProbabilities, mass);
-  }
-
   /**
    * Prefills {@code promptTokenIds} and returns the full-vocabulary log-probability of each
    * {@code labelTokenIds} entry at the next-token position. Does not sample and does not append
@@ -1641,6 +1641,7 @@ public final class LLM implements AutoCloseable {
   public static final class Builder {
 
     private final LlmModel sharedModel;
+    private final List<ModelTool> tools = new ArrayList<>();
     private LlmListener listener = LlmListeners.silent();
     private int maxNumBatchedTokens = 16384;
     private int maxNumSeqs = 512;
@@ -1658,7 +1659,6 @@ public final class LLM implements AutoCloseable {
      */
     private String systemPromptOverride = null;
     private List<LlmAdvisor> advisors = List.of();
-    private final List<ModelTool> tools = new ArrayList<>();
     private int maxToolExecutions = ToolExchange.MAX_EXECUTIONS;
     private LlmAdvisorMixer advisorMixer = LlmAdvisorMixer.defaults();
     private Predicate<String> advisorNoteFilter = note -> note != null && !note.isBlank();

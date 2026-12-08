@@ -35,17 +35,17 @@ public final class Sequence {
 
   private final int seqId;
   private final int blockSize;
-  private int[] tokenIds;
   private final int numPromptTokens;
   private final List<Integer> blockTable;
-  private int[] slotIndex = EmptyArrays.INTS;
-  private int slotIndexFilled;
-  private int slotBlocks;
   private final float temperature;
   private final int maxTokens;
   private final boolean ignoreEos;
   private final int topK;
   private final float topP;
+  private int[] tokenIds;
+  private int[] slotIndex = EmptyArrays.INTS;
+  private int slotIndexFilled;
+  private int slotBlocks;
   private Status status;
   private int lastToken;
   private int numTokens;

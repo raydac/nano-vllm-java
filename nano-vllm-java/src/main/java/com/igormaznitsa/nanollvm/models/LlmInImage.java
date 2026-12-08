@@ -18,13 +18,13 @@ import java.util.Map;
  * constructors use the defaults. A knob that does not apply to the loaded head is rejected when
  * it is not the default, so a caller cannot think a semantic map was filtered by an object score.
  *
- * @param image                   packed {@code 0xAARRGGBB} raster; must be non-empty
- * @param minProbability          lowest kept object score, in {@code [0, 1]}
- * @param imageSize               square letterbox edge, a multiple of 32 and at least 32
- * @param maxDetections           how many ranked objects an object head may return
- * @param keypointMinProbability  lowest kept pose-joint confidence, in {@code [0, 1]}
- * @param maxLabels               how many classification labels to return
- * @param classMinProbabilities   per-class score floors, keyed by a {@code classes.txt} line
+ * @param image                  packed {@code 0xAARRGGBB} raster; must be non-empty
+ * @param minProbability         lowest kept object score, in {@code [0, 1]}
+ * @param imageSize              square letterbox edge, a multiple of 32 and at least 32
+ * @param maxDetections          how many ranked objects an object head may return
+ * @param keypointMinProbability lowest kept pose-joint confidence, in {@code [0, 1]}
+ * @param maxLabels              how many classification labels to return
+ * @param classMinProbabilities  per-class score floors, keyed by a {@code classes.txt} line
  * @since 1.5.0
  */
 public record LlmInImage(
@@ -151,12 +151,12 @@ public record LlmInImage(
   public static final class Builder {
 
     private final ArgbImage image;
+    private final Map<String, Float> classMinProbabilities = new LinkedHashMap<>();
     private float minProbability = DEFAULT_MIN_PROBABILITY;
     private int imageSize = DEFAULT_IMAGE_SIZE;
     private int maxDetections = DEFAULT_MAX_DETECTIONS;
     private float keypointMinProbability = DEFAULT_KEYPOINT_MIN_PROBABILITY;
     private int maxLabels = DEFAULT_MAX_LABELS;
-    private final Map<String, Float> classMinProbabilities = new LinkedHashMap<>();
 
     private Builder(final ArgbImage image) {
       this.image = requireNonNull(image, "image");
