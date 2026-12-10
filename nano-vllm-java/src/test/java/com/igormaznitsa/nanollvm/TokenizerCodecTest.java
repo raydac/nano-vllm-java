@@ -223,7 +223,8 @@ final class TokenizerCodecTest {
               "Ċ": 12, "user": 13, "<|im_start|>": 14, "<|im_end|>": 15,
               "W": 16, "h": 17, "a": 18, "t": 19, "i": 20, "s": 21,
               "H": 22, "e": 23, "l": 24, "o": 25, "A": 26, "n": 27, "w": 28, "r": 29,
-              "b": 30, "f": 31, "y": 32, "<": 33, "|": 34, "m": 35, "_": 36, "d": 37, ">": 38
+              "b": 30, "f": 31, "y": 32, "<": 33, "|": 34, "m": 35, "_": 36, "d": 37, ">": 38,
+              "ĊĊ": 39, "<think>": 40, "</think>": 41
             },
             "merges": [
               "W h", "Wh a", "Wha t",
@@ -232,18 +233,21 @@ final class TokenizerCodecTest {
               "H e", "He l", "Hel l", "Hell o",
               "A n", "An s", "Ans w", "Answ e", "Answe r",
               "Ġ b", "Ġb r", "Ġbr i", "Ġbri e", "Ġbrie f", "Ġbrief l", "Ġbriefl y",
-              "u s", "us e", "use r"
+              "u s", "us e", "use r",
+              "Ċ Ċ"
             ]
           },
           "added_tokens": [
             {"id": 14, "content": "<|im_start|>", "special": true},
-            {"id": 15, "content": "<|im_end|>", "special": true}
+            {"id": 15, "content": "<|im_end|>", "special": true},
+            {"id": 40, "content": "<think>", "special": false},
+            {"id": 41, "content": "</think>", "special": false}
           ]
         }
         """,
       "{\"eos_token\":\"<|im_end|>\"}",
       null,
-      "{\"vocab_size\":39}");
+      "{\"vocab_size\":42}");
 
     String questionText = "<|im_start|>user\nWhat is 2+2?<|im_end|>\n";
     List<Integer> question = tok.encode(questionText);
@@ -264,6 +268,11 @@ final class TokenizerCodecTest {
     List<Integer> space = tok.encode(spaceText);
     assertEquals(spaceText, tok.decode(space, false));
     assertEquals(List.of(9, 8, 15), space);
+
+    String emptyThink = "<think>\n\n</think>\n\n";
+    List<Integer> thinkIds = tok.encode(emptyThink);
+    assertEquals(emptyThink, tok.decode(thinkIds, false));
+    assertEquals(List.of(40, 12, 12, 41, 39), thinkIds);
   }
 
   @Test
@@ -280,6 +289,18 @@ final class TokenizerCodecTest {
       true);
     List<Integer> ids = tok.encode(prompt);
     assertEquals(prompt, tok.decode(ids, false));
+
+    String noThinkPrompt = tok.applyChatTemplate(
+      List.of(java.util.Map.of("role", "user", "content", "Hi.")),
+      true,
+      false);
+    List<Integer> noThinkIds = tok.encode(noThinkPrompt);
+    assertEquals(noThinkPrompt, tok.decode(noThinkIds, false));
+    int thinkOpen = tok.tokenId("<think>").orElseThrow();
+    int thinkClose = tok.tokenId("</think>").orElseThrow();
+    assertEquals(
+      List.of(thinkOpen, 198, 198, thinkClose, 271),
+      noThinkIds.subList(noThinkIds.size() - 5, noThinkIds.size()));
   }
 
   @Test

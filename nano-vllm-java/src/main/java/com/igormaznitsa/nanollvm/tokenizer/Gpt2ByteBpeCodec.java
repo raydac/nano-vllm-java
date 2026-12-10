@@ -35,7 +35,7 @@ final class Gpt2ByteBpeCodec implements TokenCodec {
   @Override
   public List<Integer> encode(final String text) {
     List<Integer> ids = new ArrayList<>();
-    Matcher matcher = GPT2_PATTERN.matcher(text);
+    Matcher matcher = GPT2_PATTERN.matcher(text).useTransparentBounds(true);
     int length = text.length();
     int i = 0;
     while (i < length) {
