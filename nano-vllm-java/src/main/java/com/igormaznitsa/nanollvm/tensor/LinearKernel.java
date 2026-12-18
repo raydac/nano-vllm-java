@@ -1,5 +1,7 @@
 package com.igormaznitsa.nanollvm.tensor;
 
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.BLOCK_Q8_0;
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.QK8_0;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_BF16;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_F16;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_F32;
@@ -36,7 +38,7 @@ public sealed interface LinearKernel
       case TYPE_Q3_K -> packed(weight, "packed-q3_k", TYPE_Q3_K);
       case TYPE_Q4_0 -> packed(weight, "packed-q4_0", TYPE_Q4_0);
       case TYPE_Q6_K -> packed(weight, "packed-q6_k", TYPE_Q6_K);
-      case TYPE_Q8_0 -> packed(weight, "packed-q8_0", TYPE_Q8_0);
+      case TYPE_Q8_0 -> packedQ8(weight);
       case TYPE_IQ4_NL -> packed(weight, "packed-iq4_nl", TYPE_IQ4_NL);
       case TYPE_F16 -> packed(weight, "packed-f16", TYPE_F16);
       case TYPE_BF16 -> packed(weight, "packed-bf16", TYPE_BF16);
@@ -64,16 +66,30 @@ public sealed interface LinearKernel
   ) {
     int in = weight.size(1);
     int numel = weight.numel();
-    MatmulRuntime.PackedRowDequant dequant = (row, dst) ->
+    MatmulRuntime.PackedRowDequant dequant = (row, dst, dstOff) ->
       GgufDequant.dequantizeRange(
         weight.rawPacked(), ggmlType, numel,
-        Math.multiplyExact(row, in), in, dst, 0);
-    if (GgufDequant.supportsFusedDot(ggmlType)) {
-      MatmulRuntime.PackedRowDot rowDot = (row, x, xOff) ->
-        GgufDequant.dotRow(weight.rawPacked(), ggmlType, numel, row, in, x, xOff);
-      return PackedLinearKernel.of(weight, name, dequant, rowDot);
+        Math.multiplyExact(row, in), in, dst, dstOff);
+    if (!GgufDequant.supportsFusedDot(ggmlType)) {
+      return PackedLinearKernel.of(weight, name, dequant);
     }
-    return PackedLinearKernel.of(weight, name, dequant);
+    return PackedLinearKernel.of(weight, name, dequant, (row, x, xOff) ->
+      GgufDequant.dotRow(weight.rawPacked(), ggmlType, numel, row, in, x, xOff));
+  }
+
+  private static LinearKernel packedQ8(final PackedWeight weight) {
+    String name = "packed-q8_0";
+    int cols = weight.size(1);
+    if (cols % QK8_0 != 0) {
+      return packed(weight, name, TYPE_Q8_0);
+    }
+    int blocks = cols / QK8_0;
+    int rowBytes = blocks * BLOCK_Q8_0;
+    FloatKernels backend = FloatKernels.get();
+    return PackedLinearKernel.of(weight, name,
+      (row, dst, dstOff) -> backend.unpackQ8_0(weight.rawPacked(), row * rowBytes, blocks, dst,
+        dstOff),
+      (row, x, xOff) -> backend.dotQ8_0(weight.rawPacked(), row * rowBytes, blocks, x, xOff));
   }
 
   int inFeatures();

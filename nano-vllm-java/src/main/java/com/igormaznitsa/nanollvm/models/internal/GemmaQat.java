@@ -48,20 +48,21 @@ public final class GemmaQat {
     final int scaleOffset,
     final int scaleCols,
     final float[] dst,
+    final int dstOff,
     final int cols
   ) {
     requireNonNull(packed, "packed");
     requireNonNull(dst, "dst");
     if (bits == 2) {
-      unpackInt2(packed, packedRowOffset, packedWidth, dst, cols);
+      unpackInt2(packed, packedRowOffset, packedWidth, dst, dstOff, cols);
     } else if (bits == 4) {
-      unpackInt4(packed, packedRowOffset, packedWidth, dst, cols);
+      unpackInt4(packed, packedRowOffset, packedWidth, dst, dstOff, cols);
     } else if (bits == 8) {
-      unpackInt8(packed, packedRowOffset, dst, cols);
+      unpackInt8(packed, packedRowOffset, dst, dstOff, cols);
     } else {
       throw new IllegalArgumentException("unsupported QAT bit width: " + bits);
     }
-    applyScales(dst, cols, scales, scaleOffset, scaleCols);
+    applyScales(dst, dstOff, cols, scales, scaleOffset, scaleCols);
   }
 
   public static float applySrq(final float value, final float scale) {
@@ -77,13 +78,15 @@ public final class GemmaQat {
     final int rowOffset,
     final int packedWidth,
     final float[] dst,
+    final int dstOff,
     final int cols
   ) {
-    int o = 0;
-    for (int i = 0; i < packedWidth && o < cols; i++) {
+    int o = dstOff;
+    int end = dstOff + cols;
+    for (int i = 0; i < packedWidth && o < end; i++) {
       int b = packed[rowOffset + i] & 0xFF;
       dst[o++] = (b & 0x0F) - 8;
-      if (o < cols) {
+      if (o < end) {
         dst[o++] = (b >> 4) - 8;
       }
     }
@@ -94,33 +97,36 @@ public final class GemmaQat {
     final int rowOffset,
     final int packedWidth,
     final float[] dst,
+    final int dstOff,
     final int cols
   ) {
-    int o = 0;
-    for (int i = 0; i < packedWidth && o < cols; i++) {
+    int o = dstOff;
+    int end = dstOff + cols;
+    for (int i = 0; i < packedWidth && o < end; i++) {
       int b = packed[rowOffset + i] & 0xFF;
       dst[o++] = (b & 0x03) - 2;
-      if (o < cols) {
+      if (o < end) {
         dst[o++] = ((b >> 2) & 0x03) - 2;
       }
-      if (o < cols) {
+      if (o < end) {
         dst[o++] = ((b >> 4) & 0x03) - 2;
       }
-      if (o < cols) {
+      if (o < end) {
         dst[o++] = (b >> 6) - 2;
       }
     }
   }
 
   static void unpackInt8(final byte[] packed, final int rowOffset, final float[] dst,
-                         final int cols) {
+                         final int dstOff, final int cols) {
     for (int i = 0; i < cols; i++) {
-      dst[i] = packed[rowOffset + i];
+      dst[dstOff + i] = packed[rowOffset + i];
     }
   }
 
   private static void applyScales(
     final float[] dst,
+    final int dstOff,
     final int cols,
     final float[] scales,
     final int scaleOffset,
@@ -132,7 +138,7 @@ public final class GemmaQat {
         "scaleCols %d does not divide unpacked width %d".formatted(scaleCols, cols));
     }
     int block = cols / scaleCols;
-    int pos = 0;
+    int pos = dstOff;
     for (int s = 0; s < scaleCols; s++) {
       float scale = scales[scaleOffset + s];
       int end = pos + block;

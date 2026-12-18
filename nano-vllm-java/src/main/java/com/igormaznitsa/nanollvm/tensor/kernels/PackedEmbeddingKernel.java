@@ -76,14 +76,12 @@ public final class PackedEmbeddingKernel implements EmbeddingKernel {
     final float[] ids, final int idsOff, final int count,
     final float[] out, final int outOff
   ) {
-    float[] row = new float[this.embeddingDim];
     for (int i = 0; i < count; i++) {
       int id = Math.round(ids[idsOff + i]);
       if (id < 0 || id >= this.vocabSize) {
         throw new IndexOutOfBoundsException("token id " + id);
       }
-      this.dequant.dequantizeRow(id, row);
-      System.arraycopy(row, 0, out, outOff + i * this.embeddingDim, this.embeddingDim);
+      this.dequant.dequantizeRow(id, out, outOff + i * this.embeddingDim);
     }
   }
 }

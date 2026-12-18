@@ -224,8 +224,7 @@ public final class GgufDequant {
         QK5_0, BLOCK_Q5_0, GgufDequant::dequantOneQ5_0);
       case TYPE_Q5_1 -> dequantizeBlockedRange(packed, numel, elemStart, elemCount, dst, dstOff,
         QK5_1, BLOCK_Q5_1, GgufDequant::dequantOneQ5_1);
-      case TYPE_Q8_0 -> dequantizeBlockedRange(packed, numel, elemStart, elemCount, dst, dstOff,
-        QK8_0, BLOCK_Q8_0, GgufDequant::dequantOneQ8_0);
+      case TYPE_Q8_0 -> dequantizeQ8Range(packed, numel, elemStart, elemCount, dst, dstOff);
       case TYPE_Q8_1 -> dequantizeBlockedRange(packed, numel, elemStart, elemCount, dst, dstOff,
         QK8_1, BLOCK_Q8_1, GgufDequant::dequantOneQ8_1);
       case TYPE_Q2_K -> dequantizeBlockedRange(packed, numel, elemStart, elemCount, dst, dstOff,
@@ -373,14 +372,18 @@ public final class GgufDequant {
     return sum;
   }
 
-  private static float dotQ8_0(
+  public static float q8BlockScale(final byte[] packed, final int blockOffset) {
+    return Float.float16ToFloat((short) u16LE(packed, blockOffset));
+  }
+
+  public static float dotQ8_0(
     final byte[] packed, final int startByte, final int blocks, final float[] x, final int xOff
   ) {
     float total = 0f;
     int byteOff = startByte;
     int xb = xOff;
     for (int b = 0; b < blocks; b++) {
-      float d = Float.float16ToFloat((short) u16LE(packed, byteOff));
+      float d = q8BlockScale(packed, byteOff);
       int qsOff = byteOff + 2;
       float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
       for (int j = 0; j < QK8_0; j += 4) {
@@ -627,6 +630,30 @@ public final class GgufDequant {
     }
   }
 
+  private static void dequantizeQ8Range(
+    final byte[] packed, final int numel, final int start, final int count,
+    final float[] dst, final int dstOff
+  ) {
+    if (((numel | start | count) & (QK8_0 - 1)) != 0) {
+      dequantizeBlockedRange(packed, numel, start, count, dst, dstOff, QK8_0, BLOCK_Q8_0,
+        GgufDequant::dequantOneQ8_0);
+      return;
+    }
+
+    dequantizeQ8Blocks(packed, Math.multiplyExact(start / QK8_0, BLOCK_Q8_0), count / QK8_0,
+      dst, dstOff);
+  }
+
+  public static void dequantizeQ8Blocks(
+    final byte[] packed, final int offset, final int blocks, final float[] dst, final int dstOff
+  ) {
+    int byteOffset = offset;
+    for (int output = dstOff; output < dstOff + blocks * QK8_0; output += QK8_0) {
+      dequantOneQ8_0(packed, byteOffset, dst, output);
+      byteOffset += BLOCK_Q8_0;
+    }
+  }
+
   private static void dequantizeUnitStride(
     final byte[] packed,
     final int ggmlType,
@@ -771,7 +798,7 @@ public final class GgufDequant {
   private static void dequantOneQ8_0(
     final byte[] packed, final int byteOff, final float[] dst, final int dstOff
   ) {
-    float d = Float.float16ToFloat((short) u16LE(packed, byteOff));
+    float d = q8BlockScale(packed, byteOff);
     int qsOff = byteOff + 2;
     for (int j = 0; j < QK8_0; j++) {
       dst[dstOff + j] = packed[qsOff + j] * d;

@@ -49,10 +49,10 @@ public sealed interface EmbeddingKernel permits DenseEmbeddingKernel, PackedEmbe
   ) {
     int dim = weight.size(1);
     int numel = weight.numel();
-    return PackedEmbeddingKernel.of(weight, name, (row, dst) ->
+    return PackedEmbeddingKernel.of(weight, name, (row, dst, dstOff) ->
       GgufDequant.dequantizeRange(
         weight.rawPacked(), ggmlType, numel,
-        Math.multiplyExact(row, dim), dim, dst, 0));
+        Math.multiplyExact(row, dim), dim, dst, dstOff));
   }
 
   int vocabSize();

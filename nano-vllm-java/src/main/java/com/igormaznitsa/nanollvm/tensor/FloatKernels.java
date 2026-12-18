@@ -1,5 +1,7 @@
 package com.igormaznitsa.nanollvm.tensor;
 
+import com.igormaznitsa.nanollvm.internal.GgufDequant;
+
 /**
  * Pluggable low-level float kernels over contiguous {@code float[]} slices.
  *
@@ -202,6 +204,16 @@ public abstract class FloatKernels {
    */
   public abstract float dot(final float[] a, final int aOffset, final float[] b, final int bOffset,
                             final int n);
+
+  public float dotQ8_0(final byte[] packed, final int offset, final int blocks,
+                       final float[] x, final int xOff) {
+    return GgufDequant.dotQ8_0(packed, offset, blocks, x, xOff);
+  }
+
+  public void unpackQ8_0(final byte[] packed, final int offset, final int blocks,
+                         final float[] dst, final int dstOff) {
+    GgufDequant.dequantizeQ8Blocks(packed, offset, blocks, dst, dstOff);
+  }
 
   /**
    * Sum of squares over one slice: {@code Σ<sub>i=0..n-1</sub> a[offset+i]<sup>2</sup>}.

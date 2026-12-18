@@ -144,6 +144,7 @@
 
           bench.kernels: scalar (default), vector, auto, tornado.
           bench.event: cpu (default), wall, alloc, lock, itimer.
+          On Windows: -Dbench.event= -Dbench.vmArg=-XX:StartFlightRecording=filename=bench.jfr,settings=profile
         -->
         <profile>
             <id>bench</id>
@@ -156,6 +157,10 @@
                 <bench.seqs>8</bench.seqs>
                 <bench.maxInput></bench.maxInput>
                 <bench.maxOutput></bench.maxOutput>
+                <bench.threads></bench.threads>
+                <bench.warmups>2</bench.warmups>
+                <bench.runs>5</bench.runs>
+                <bench.vmArg>-da</bench.vmArg>
                 <bench.profile.file>${project.build.directory}/bench-profile/bench-${bench.kernels}</bench.profile.file>
                 <bench.executable>java</bench.executable>
             </properties>
@@ -177,6 +182,7 @@
                                     <longClasspath>true</longClasspath>
                                     <arguments>
                                         <argument>-Xmx16g</argument>
+                                        <argument>${bench.vmArg}</argument>
                                         <argument>--add-modules=jdk.incubator.vector</argument>
                                         <argument>--enable-native-access=ALL-UNNAMED</argument>
                                         <argument>-Dnanollvm.kernels=${bench.kernels}</argument>
@@ -185,6 +191,9 @@
                                         <argument>-Dnanollvm.profile.file=${bench.profile.file}</argument>
                                         <argument>-Dnanollvm.bench.maxInput=${bench.maxInput}</argument>
                                         <argument>-Dnanollvm.bench.maxOutput=${bench.maxOutput}</argument>
+                                        <argument>-Dnanollvm.cpu.threads=${bench.threads}</argument>
+                                        <argument>-Dnanollvm.bench.warmups=${bench.warmups}</argument>
+                                        <argument>-Dnanollvm.bench.runs=${bench.runs}</argument>
                                         <argument>-classpath</argument>
                                         <classpath/>
                                         <argument>com.igormaznitsa.nanollvm.samples.Bench</argument>

@@ -88,10 +88,8 @@ public final class PackedLinearKernel implements LinearKernel {
 
   public Tensor materialize() {
     float[] data = new float[Math.multiplyExact(this.outFeatures, this.inFeatures)];
-    float[] row = new float[this.inFeatures];
     for (int r = 0; r < this.outFeatures; r++) {
-      this.dequant.dequantizeRow(r, row);
-      System.arraycopy(row, 0, data, r * this.inFeatures, this.inFeatures);
+      this.dequant.dequantizeRow(r, data, r * this.inFeatures);
     }
     return Tensor.of(data, this.outFeatures, this.inFeatures);
   }

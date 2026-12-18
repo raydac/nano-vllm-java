@@ -535,7 +535,7 @@ public final class MatmulRuntime implements AutoCloseable {
     }
     float[] row = new float[in];
     for (int o = out0; o < out1; o++) {
-      dequant.dequantizeRow(o, row);
+      dequant.dequantizeRow(o, row, 0);
       float b = bias != null ? bias[o] : 0f;
       if (rows == 1) {
         y[yOffset + o] = b + KERNELS.dot(x, xOffset, row, 0, in);
@@ -557,14 +557,12 @@ public final class MatmulRuntime implements AutoCloseable {
   ) {
     final int panelRows = 8;
     float[] panel = new float[panelRows * in];
-    float[] row = new float[in];
     float[] panelBias = bias == null ? null : new float[panelRows];
     int o = out0;
     while (o < out1) {
       int count = Math.min(panelRows, out1 - o);
       for (int p = 0; p < count; p++) {
-        dequant.dequantizeRow(o + p, row);
-        System.arraycopy(row, 0, panel, p * in, in);
+        dequant.dequantizeRow(o + p, panel, p * in);
         if (panelBias != null) {
           panelBias[p] = bias[o + p];
         }
@@ -585,7 +583,7 @@ public final class MatmulRuntime implements AutoCloseable {
 
   @FunctionalInterface
   public interface PackedRowDequant {
-    void dequantizeRow(int row, float[] dst);
+    void dequantizeRow(int row, float[] dst, int dstOff);
   }
 
   @FunctionalInterface

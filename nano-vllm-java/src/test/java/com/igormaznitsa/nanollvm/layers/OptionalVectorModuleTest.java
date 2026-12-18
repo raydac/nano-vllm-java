@@ -21,7 +21,7 @@ final class OptionalVectorModuleTest {
   }
 
   @Test
-  void attentionAndDepthwiseConvRunWithoutTheVectorModule() throws Exception {
+  void attentionDepthwiseConvAndPackedDotRunWithoutTheVectorModule() throws Exception {
     Path java = Path.of(System.getProperty("java.home"), "bin", "java");
     Path javaExe = java.resolveSibling("java.exe");
     String command = Files.isExecutable(javaExe) ? javaExe.toString() : java.toString();

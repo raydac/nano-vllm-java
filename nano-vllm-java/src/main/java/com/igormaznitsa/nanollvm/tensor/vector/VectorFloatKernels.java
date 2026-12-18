@@ -1,6 +1,11 @@
 package com.igormaznitsa.nanollvm.tensor.vector;
 
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.BLOCK_Q8_0;
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.QK8_0;
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.q8BlockScale;
+
 import com.igormaznitsa.nanollvm.tensor.FloatKernels;
+import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
@@ -33,6 +38,11 @@ public final class VectorFloatKernels extends FloatKernels {
 
   private static final VectorSpecies<Float> SPECIES = FloatVector.SPECIES_PREFERRED;
   private static final int LANE = SPECIES.length();
+  private static final VectorSpecies<Byte> Q8_BYTES = switch (LANE) {
+    case 16 -> ByteVector.SPECIES_128;
+    case 32 -> ByteVector.SPECIES_256;
+    default -> ByteVector.SPECIES_64;
+  };
   private static final int UNROLL = 4;
   private static final int GEMV_PANEL = 8;
   private static final int GEMM_TILE_K = 256;
@@ -84,6 +94,54 @@ public final class VectorFloatKernels extends FloatKernels {
       sum += a[aOffset + i] * b[bOffset + i];
     }
     return sum;
+  }
+
+  private static FloatVector q8Weights(final byte[] packed, final int offset, final int lane) {
+    return (FloatVector) ByteVector.fromArray(Q8_BYTES, packed, offset + BLOCK_Q8_0 - QK8_0 + lane)
+      .convertShape(VectorOperators.B2F, SPECIES, 0);
+  }
+
+  @Override
+  public void unpackQ8_0(final byte[] packed, final int offset, final int blocks,
+                         final float[] dst, final int dstOff) {
+    if (Q8_BYTES.length() != LANE) {
+      super.unpackQ8_0(packed, offset, blocks, dst, dstOff);
+      return;
+    }
+
+    int byteOffset = offset;
+    int outputOffset = dstOff;
+    for (int block = 0; block < blocks; block++) {
+      float scale = q8BlockScale(packed, byteOffset);
+      for (int lane = 0; lane < QK8_0; lane += LANE) {
+        q8Weights(packed, byteOffset, lane).mul(scale).intoArray(dst, outputOffset + lane);
+      }
+      byteOffset += BLOCK_Q8_0;
+      outputOffset += QK8_0;
+    }
+  }
+
+  @Override
+  public float dotQ8_0(final byte[] packed, final int offset, final int blocks,
+                       final float[] x, final int xOff) {
+    if (Q8_BYTES.length() != LANE) {
+      return super.dotQ8_0(packed, offset, blocks, x, xOff);
+    }
+
+    FloatVector total = FloatVector.zero(SPECIES);
+    int byteOffset = offset;
+    int inputOffset = xOff;
+    for (int block = 0; block < blocks; block++) {
+      FloatVector subtotal = FloatVector.zero(SPECIES);
+      for (int lane = 0; lane < QK8_0; lane += LANE) {
+        subtotal = q8Weights(packed, byteOffset, lane)
+          .fma(FloatVector.fromArray(SPECIES, x, inputOffset + lane), subtotal);
+      }
+      total = total.add(subtotal.mul(q8BlockScale(packed, byteOffset)));
+      byteOffset += BLOCK_Q8_0;
+      inputOffset += QK8_0;
+    }
+    return total.reduceLanes(VectorOperators.ADD);
   }
 
   @Override

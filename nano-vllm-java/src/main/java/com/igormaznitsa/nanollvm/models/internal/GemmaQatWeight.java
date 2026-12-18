@@ -88,13 +88,13 @@ public final class GemmaQatWeight {
     return this.outputActivationScale;
   }
 
-  public void dequantizeRow(final int row, final float[] dst) {
+  public void dequantizeRow(final int row, final float[] dst, final int dstOff) {
     this.requirePacked();
     if (row < 0 || row >= this.rows) {
       throw new IndexOutOfBoundsException("QAT row " + row);
     }
-    if (dst.length < this.cols) {
-      throw new IllegalArgumentException("dst shorter than unpacked width");
+    if (dstOff < 0 || dstOff > dst.length - this.cols) {
+      throw new IndexOutOfBoundsException("QAT destination row does not fit");
     }
     GemmaQat.unpackRow(
       this.packed,
@@ -105,16 +105,15 @@ public final class GemmaQatWeight {
       row * this.scaleCols,
       this.scaleCols,
       dst,
+      dstOff,
       this.cols);
   }
 
   public Tensor materialize() {
     this.requirePacked();
     float[] data = new float[Math.multiplyExact(this.rows, this.cols)];
-    float[] row = new float[this.cols];
     for (int r = 0; r < this.rows; r++) {
-      this.dequantizeRow(r, row);
-      System.arraycopy(row, 0, data, r * this.cols, this.cols);
+      this.dequantizeRow(r, data, r * this.cols);
     }
     return Tensor.of(data, this.rows, this.cols);
   }

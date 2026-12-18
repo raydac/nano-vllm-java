@@ -1,5 +1,6 @@
 package com.igormaznitsa.nanollvm;
 
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.BLOCK_Q8_0;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_BF16;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_F16;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_I2_S;
@@ -14,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.igormaznitsa.nanollvm.engine.BlockManager;
 import com.igormaznitsa.nanollvm.engine.KvCacheArena;
@@ -33,9 +35,12 @@ import com.igormaznitsa.nanollvm.layers.ScaledDotProductAttention;
 import com.igormaznitsa.nanollvm.layers.ShortConv;
 import com.igormaznitsa.nanollvm.llm.Config;
 import com.igormaznitsa.nanollvm.llm.SamplingDefaults;
+import com.igormaznitsa.nanollvm.models.internal.PackedWeight;
 import com.igormaznitsa.nanollvm.models.llmcontainer.SafetensorsReader;
+import com.igormaznitsa.nanollvm.tensor.EmbeddingKernel;
 import com.igormaznitsa.nanollvm.tensor.FloatKernels;
 import com.igormaznitsa.nanollvm.tensor.FloatKernelsFactory;
+import com.igormaznitsa.nanollvm.tensor.LinearKernel;
 import com.igormaznitsa.nanollvm.tensor.MatmulRuntime;
 import com.igormaznitsa.nanollvm.tensor.Ops;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
@@ -156,6 +161,83 @@ final class InternalFixesAndSpeedupsTest {
       for (float v : copy) {
         assertEquals(0f, v, 0f);
       }
+    }
+  }
+
+  private static PackedWeight q8Weight(final int rows, final int cols) {
+    int elements = rows * cols;
+    byte[] packed = new byte[(int) GgufDequant.packedByteLength(TYPE_Q8_0, elements)];
+    new Random(421).nextBytes(packed);
+    for (int block = 0; block < packed.length; block += BLOCK_Q8_0) {
+      packed[block] = 0;
+      packed[block + 1] = 0x20;
+    }
+    return new PackedWeight(packed, TYPE_Q8_0, new int[] {rows, cols}, elements);
+  }
+
+  @Test
+  void packedQ8ProjectionMatchesDenseWithBiasOffsetsAndPanelTails() {
+    int in = 64;
+    int out = 137;
+    PackedWeight weight = q8Weight(out, in);
+    LinearKernel packed = LinearKernel.of(weight);
+    LinearKernel dense = LinearKernel.of(weight.materialize());
+    float[] bias = randomTensor(new Random(5), out).data();
+    try (MatmulRuntime runtime = MatmulRuntime.builder().cpuThreads(2).build()) {
+      for (int rows : new int[] {1, 3, 4, 17}) {
+        float[] x = randomTensor(new Random(rows), 3 + rows * in).data();
+        float[] actual = new float[rows * out + 5];
+        Arrays.fill(actual, 93f);
+        float[] expected = actual.clone();
+        packed.apply(x, 3, bias, actual, 2, rows, runtime);
+        dense.apply(x, 3, bias, expected, 2, rows, runtime);
+        assertArrayEquals(expected, actual, 1e-4f, "rows=" + rows);
+      }
+    }
+  }
+
+  @Test
+  void packedQ8EmbeddingWritesOnlyTheSelectedOutputRows() {
+    int width = 32;
+    PackedWeight weight = q8Weight(3, width);
+    float[] ids = {8f, 2f, 0f, 8f};
+    float[] actual = new float[2 * width + 5];
+    Arrays.fill(actual, 93f);
+    float[] expected = actual.clone();
+    EmbeddingKernel.of(weight.materialize()).gather(ids, 1, 2, expected, 2);
+    EmbeddingKernel.of(weight).gather(ids, 1, 2, actual, 2);
+    assertArrayEquals(expected, actual);
+  }
+
+  @Test
+  void packedQ8AlignedAndPartialDecodesAgreeAtNonzeroOffsets() {
+    PackedWeight weight = q8Weight(3, 64);
+    float[] aligned = new float[66];
+    float[] partial = new float[66];
+    aligned[0] = partial[0] = 93f;
+    aligned[65] = partial[65] = 93f;
+    weight.dequantizeRange(64, 64, aligned, 1);
+    weight.dequantizeRange(64, 31, partial, 1);
+    weight.dequantizeRange(95, 33, partial, 32);
+    assertArrayEquals(aligned, partial);
+  }
+
+  @Test
+  void vectorQ8DotUsesSignedBytesAndTheScaleOfEachBlock() {
+    assumeTrue(FloatKernelsFactory.isVectorApiAvailable());
+    int width = 128;
+    byte[] packed = q8Weight(3, width).rawPacked();
+    for (int block = 0; block < packed.length / BLOCK_Q8_0; block++) {
+      packed[block * BLOCK_Q8_0 + 1] = (byte) (0x20 + (block * 3) % 20);
+    }
+    float[] x = randomTensor(new Random(34), width + 5).data();
+    FloatKernels scalar = FloatKernelsFactory.create("scalar");
+    FloatKernels vector = FloatKernelsFactory.create("vector");
+    int blocks = width / GgufDequant.QK8_0;
+    for (int row = 0; row < 3; row++) {
+      int offset = row * blocks * BLOCK_Q8_0;
+      assertEquals(scalar.dotQ8_0(packed, offset, blocks, x, 3),
+        vector.dotQ8_0(packed, offset, blocks, x, 3), 1e-4f);
     }
   }
 

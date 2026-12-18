@@ -9,41 +9,28 @@ import com.igormaznitsa.nanollvm.samples.utils.BenchProfiler;
 import com.igormaznitsa.nanollvm.samples.utils.BundledModels;
 import com.igormaznitsa.nanollvm.utils.NanoLlvmProps;
 import java.nio.file.Path;
-import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
+import java.util.Set;
 import java.util.stream.IntStream;
 
-/**
- * Command-line throughput smoke test for the inference engine.
- *
- * <p>Loads a model via {@link BundledModels#resolveDefault(String[])}, builds an {@link LLM},
- * and runs one batched {@link LLM#generateTokenIds} over random token-id prompts (quality is
- * irrelevant; the goal is wall-clock tok/s).
- *
- * <p>Args: optional model path/name; optional sequence count (default {@code 8}).
- * Typical: {@code MAVEN_OPTS="-Xmx8g" mvn22 -pl nano-vllm-java-samples -q exec:java
- * -Dexec.mainClass=com.igormaznitsa.nanollvm.samples.Bench
- * -Dexec.args="models/Qwen3-0.6B 8"}
- *
- * <p>Profile that generate with async-profiler (scalar by default):
- * {@code mvn22 -pl nano-vllm-java-samples -am -Pbench package exec:exec@bench}.
- * {@code -Dbench.kernels=vector} selects the Vector API. {@code -Dbench.seqs},
- * {@code -Dbench.maxInput}, and {@code -Dbench.maxOutput} shorten the run. Reports are written
- * under {@code nano-vllm-java-samples/target/bench-profile/}.
- */
 public final class Bench {
 
   static final String PROP_MAX_INPUT = "nanollvm.bench.maxInput";
   static final String PROP_MAX_OUTPUT = "nanollvm.bench.maxOutput";
+  private static final String PROP_THREADS = "nanollvm.cpu.threads";
+  private static final String PROP_WARMUPS = "nanollvm.bench.warmups";
+  private static final String PROP_RUNS = "nanollvm.bench.runs";
 
-  private static final int MAX_MODEL_LEN = 512;
   private static final int KV_BLOCK_SIZE = 256;
-  private static final int MAX_INPUT_LEN = 128;
-  private static final int MAX_OUTPUT_LEN = 64;
-  private static final int MIN_INPUT_LEN = 16;
-  private static final int MIN_OUTPUT_LEN = 8;
+  private static final String PROMPT_WORDS = """
+    In the library, a student opened a book about rivers, forests, and mountains.
+    The author described how water travels from the hills to the sea, changing the land along
+    the way. After reading, the student wrote a short summary and discussed what they learned
+    with a friend.
+    """;
 
   private Bench() {
   }
@@ -51,63 +38,105 @@ public final class Bench {
   public static void main(final String[] args) {
     Path path = BundledModels.resolveDefault(args);
     int numSeqs = args.length > 1 ? Integer.parseInt(args[1]) : 8;
-    int blocksPerSeq = (MAX_MODEL_LEN + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-    int kvBlocks = Math.max(1, numSeqs) * blocksPerSeq;
+    if (numSeqs < 1) {
+      throw new IllegalArgumentException("Sequence count must be >= 1");
+    }
 
-    System.out.println("Loading model from " + path);
-    System.out.println(
-      "Architecture: auto from config.json (override -Dnanollvm.arch=qwen3|gemma3)");
-    int maxInput = inclusiveLimit(PROP_MAX_INPUT, MAX_INPUT_LEN, MIN_INPUT_LEN);
-    int maxOutput = inclusiveLimit(PROP_MAX_OUTPUT, MAX_OUTPUT_LEN, MIN_OUTPUT_LEN);
-    System.out.printf(
-      Locale.ROOT,
-      "Bench: %d seqs, maxModelLen=%d, input<=%d, output<=%d, kvBlocks=%d (heap max %.1f GiB)%n",
-      numSeqs,
-      MAX_MODEL_LEN,
-      maxInput,
-      maxOutput,
-      kvBlocks,
-      Runtime.getRuntime().maxMemory() / (1024.0 * 1024.0 * 1024.0));
+    int input = inclusiveLimit(PROP_MAX_INPUT, 128, 16);
+    int output = inclusiveLimit(PROP_MAX_OUTPUT, 64, 8);
+    int threads = inclusiveLimit(PROP_THREADS, Runtime.getRuntime().availableProcessors(), 1);
+    int warmups = inclusiveLimit(PROP_WARMUPS, 2, 0);
+    int runs = inclusiveLimit(PROP_RUNS, 5, 1);
+    int maxModelLen = Math.addExact(input, output);
+    int kvBlocks = Math.multiplyExact(numSeqs, Math.ceilDiv(maxModelLen, KV_BLOCK_SIZE));
+    System.out.printf(Locale.ROOT,
+      "Bench: %s, %d seqs, %d prompt tokens, %d max new tokens, %d threads, %d warmups, %d runs%n",
+      path, numSeqs, input, output, threads, warmups, runs);
 
-    Random rnd = new Random();
     try (LlmModel model = LlmModelFactory.make(path, LlmListeners.toSystem());
          LLM llm = LLM.builder(model)
-           .maxModelLen(MAX_MODEL_LEN)
+           .maxModelLen(maxModelLen)
            .maxNumSeqs(numSeqs)
            .kvcacheBlockSize(KV_BLOCK_SIZE)
            .numKvcacheBlocks(kvBlocks)
+           .cpuThreads(threads)
            .listen(LlmListeners.toSystem())
            .build()) {
-
-      List<List<Integer>> prompts = IntStream.range(0, numSeqs)
-        .mapToObj(i -> {
-          int len = MIN_INPUT_LEN + rnd.nextInt(maxInput - MIN_INPUT_LEN + 1);
-          return IntStream.range(0, len)
-            .map(t -> rnd.nextInt(10_000))
-            .boxed()
-            .toList();
-        })
+      List<Integer> vocabulary = llm.tokenizer().encode(PROMPT_WORDS);
+      List<List<List<Integer>>> batches = IntStream.range(0, Math.addExact(warmups, runs))
+        .mapToObj(i -> prompts(vocabulary, numSeqs, input, i))
         .toList();
-      List<SamplingParams> params = IntStream.range(0, numSeqs)
-        .mapToObj(i -> SamplingParams.builder()
-          .temperature(0.6f)
-          .maxTokens(MIN_OUTPUT_LEN + rnd.nextInt(maxOutput - MIN_OUTPUT_LEN + 1))
-          .ignoreEos(true)
-          .build())
-        .toList();
+      SamplingParams params = SamplingParams.builder().deterministic().maxTokens(output)
+        .ignoreEos(true).build();
+      for (int i = 0; i < warmups; i++) {
+        llm.generateTokenIds(batches.get(i), params);
+      }
 
       try (BenchProfiler profile = BenchProfiler.open()) {
-        long started = System.nanoTime();
-        llm.generateTokenIds(prompts, params, false, Duration.ZERO, null);
-        double seconds = (System.nanoTime() - started) / 1e9;
-        int totalTokens = params.stream().mapToInt(SamplingParams::maxTokens).sum();
-        System.out.printf(
-          Locale.ROOT,
-          "Total: %dtok, Time: %.2fs, Throughput: %.2ftok/s%n",
-          totalTokens,
-          seconds,
-          totalTokens / seconds);
+        for (int i = 0; i < runs; i++) {
+          measure(llm, batches.get(warmups + i), params, i + 1);
+        }
       }
+    }
+  }
+
+  static List<List<Integer>> prompts(
+    final List<Integer> vocabulary, final int sequences, final int length, final int round
+  ) {
+    return IntStream.range(0, sequences)
+      .mapToObj(i -> new Random(((long) round << 32) | i).ints(length, 0, vocabulary.size())
+        .map(vocabulary::get)
+        .boxed()
+        .toList())
+      .toList();
+  }
+
+  private static void measure(final LLM llm, final List<List<Integer>> prompts,
+                              final SamplingParams params, final int run) {
+    TokenTiming timing = new TokenTiming(prompts.size());
+    long started = System.nanoTime();
+    List<LLM.GenerationOutput> outputs = llm.generateTokenIds(prompts, params,
+      (LLM.TokenEvent event) -> timing.recordToken(event.seqId(), System.nanoTime() - started));
+    double seconds = (System.nanoTime() - started) / 1e9;
+    int checksum = outputs.stream().map(LLM.GenerationOutput::tokenIds).toList().hashCode();
+    System.out.printf(Locale.ROOT,
+      "Run %d: %d tokens, first %.2f ms, all first %.2f ms, decode %.2f tok/s, total %.3f s, "
+        + "ids %08x%n",
+      run, timing.emitted, timing.first / 1e6, timing.allFirst / 1e6, timing.decodeRate(), seconds,
+      checksum);
+  }
+
+  static final class TokenTiming {
+
+    private final int sequences;
+    private final Set<Integer> seen = new HashSet<>();
+    private long first;
+    private long allFirst;
+    private long last;
+    private int emitted;
+    private int decoded;
+
+    TokenTiming(final int sequences) {
+      this.sequences = sequences;
+    }
+
+    void recordToken(final int sequenceId, final long elapsedNanos) {
+      if (this.emitted++ == 0) {
+        this.first = elapsedNanos;
+      }
+      if (this.seen.size() < this.sequences) {
+        if (this.seen.add(sequenceId) && this.seen.size() == this.sequences) {
+          this.allFirst = elapsedNanos;
+        }
+      } else {
+        this.decoded++;
+      }
+      this.last = elapsedNanos;
+    }
+
+    double decodeRate() {
+      return this.decoded == 0 || this.last == this.allFirst
+        ? 0d : this.decoded * 1e9 / (this.last - this.allFirst);
     }
   }
 

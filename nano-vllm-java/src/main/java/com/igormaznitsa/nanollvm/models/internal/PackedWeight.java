@@ -101,18 +101,12 @@ public final class PackedWeight {
       this.packed, this.ggmlType, this.numel, elemStart, elemCount, dst, dstOff);
   }
 
-  /**
-   * Dequantizes one row of a rank-2 weight {@code [rows, cols]} into {@code dst[0..cols)}.
-   */
-  public void dequantizeRow(final int row, final float[] dst) {
+  public void dequantizeRow(final int row, final float[] dst, final int dstOff) {
     if (this.shape.length != 2) {
       throw new IllegalStateException("dequantizeRow requires rank-2 weight");
     }
     int cols = this.shape[1];
-    if (dst.length < cols) {
-      throw new IllegalArgumentException("dst too short for row width " + cols);
-    }
-    this.dequantizeRange(Math.multiplyExact(row, cols), cols, dst, 0);
+    this.dequantizeRange(Math.multiplyExact(row, cols), cols, dst, dstOff);
   }
 
   /**
