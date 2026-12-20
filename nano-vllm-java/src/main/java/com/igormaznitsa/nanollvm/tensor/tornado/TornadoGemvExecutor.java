@@ -3,6 +3,7 @@ package com.igormaznitsa.nanollvm.tensor.tornado;
 import static uk.ac.manchester.tornado.api.enums.DataTransferMode.EVERY_EXECUTION;
 import static uk.ac.manchester.tornado.api.enums.DataTransferMode.FIRST_EXECUTION;
 
+import com.igormaznitsa.nanollvm.tensor.MatmulRuntime.PackedRowDequant;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -31,8 +32,10 @@ import uk.ac.manchester.tornado.api.exceptions.TornadoExecutionPlanException;
 final class TornadoGemvExecutor {
 
   private static final int MAX_CACHED_PLANS = 256;
-
-  private static final Map<TileKey, StreamedTile> STREAMED_TILES = new LinkedHashMap<>();
+  private static final int MAX_STREAMED_TILES = 16;
+  private static final long PACKED_TILE_BYTES = 4L * 1024 * 1024;
+  private static final LinkedHashMap<TileKey, StreamedTile> STREAMED_TILES =
+    new LinkedHashMap<>(MAX_STREAMED_TILES, 0.75f, true);
   private static final String GRAPH_NAME = "nanollvm-gemv";
   private static final String TASK_NAME = "gemv";
   private static final String SCHEDULER_KEY = GRAPH_NAME + "." + TASK_NAME;
@@ -111,20 +114,42 @@ final class TornadoGemvExecutor {
     return rows > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) rows;
   }
 
+  static void projectPacked(
+    final float[] x, final int xOff, final PackedRowDequant dequant,
+    final float[] bias, final float[] y, final int yOff,
+    final int rows, final int in, final int out
+  ) {
+    TornadoLaunchLock.lock();
+    try {
+      keepRowCount(rows);
+      final long budget = Math.min(PACKED_TILE_BYTES, TornadoDeviceBudget.weightBytes());
+      projectInWeightTiles(x, xOff, bias, y, yOff, rows, in, out, 0, out,
+        tileOutputRows(Math.max(in, rows), budget), (target, start, count) -> {
+          for (int row = 0; row < count; row++) {
+            dequant.dequantizeRow(start + row, target, row * in);
+          }
+        });
+    } catch (TornadoExecutionPlanException failed) {
+      throw new IllegalStateException("TornadoVM packed projection failed", failed);
+    } finally {
+      TornadoLaunchLock.unlock();
+    }
+  }
+
   private static void projectInWeightTiles(
     final float[] x, final int xOff,
-    final float[] w, final int wOff,
     final float[] bias,
     final float[] y, final int yOff,
     final int rows, final int in, final int rowStride,
-    final int out0, final int out1, final long budgetBytes
+    final int out0, final int out1, final int tile, final TileLoader loader
   ) throws TornadoExecutionPlanException {
-    int tile = tileOutputRows(in, budgetBytes);
-    boolean withBias = bias != null;
     for (int out = out0; out < out1; ) {
-      int count = Math.min(tile, out1 - out);
-      StreamedTile plan = streamedTile(rows, in, count, withBias);
-      plan.copySlice(w, wOff, bias, out, count);
+      final int count = Math.min(tile, out1 - out);
+      final StreamedTile plan = streamedTile(rows, in, count, bias != null);
+      loader.load(plan.weight(), out, count);
+      if (bias != null) {
+        System.arraycopy(bias, out, plan.bias(), 0, count);
+      }
       plan.execute(x, xOff, y, Math.addExact(yOff, out), rowStride);
       out += count;
     }
@@ -138,9 +163,52 @@ final class TornadoGemvExecutor {
     if (cached != null) {
       return cached;
     }
+    if (STREAMED_TILES.size() == MAX_STREAMED_TILES) {
+      STREAMED_TILES.pollFirstEntry().getValue().closeQuietly();
+    }
     StreamedTile compiled = StreamedTile.compile(rows, in, outCount, withBias);
     STREAMED_TILES.put(key, compiled);
     return compiled;
+  }
+
+  static void gemvRows(
+    final float[] x, final int xOff,
+    final float[] w, final int wOff,
+    final float[] bias,
+    final float[] y, final int yOff,
+    final int rows, final int in, final int rowStride,
+    final int out0, final int out1
+  ) {
+    int outCount = out1 - out0;
+    if (rows <= 0 || outCount <= 0 || in < 0) {
+      return;
+    }
+    if (outCount > Integer.MAX_VALUE / rows) {
+      throw new IllegalArgumentException("TornadoVM GEMV launch exceeds Integer range");
+    }
+    TornadoLaunchLock.lock();
+    try {
+      keepRowCount(rows);
+      long budgetBytes = TornadoDeviceBudget.weightBytes();
+      if (weightSpanBytes(outCount, in) > budgetBytes) {
+        projectInWeightTiles(x, xOff, bias, y, yOff, rows, in, rowStride, out0, out1,
+          tileOutputRows(in, budgetBytes), (target, start, count) ->
+            System.arraycopy(w, Math.toIntExact(wOff + (long) start * in), target, 0,
+              target.length));
+        return;
+      }
+      WeightKey key = WeightKey.of(w, wOff, bias, in, out0, outCount, rows);
+      TornadoGemvLaunch plan = cached(key);
+      try {
+        plan.execute(x, xOff, y, yOff, rowStride);
+      } catch (RuntimeException | TornadoExecutionPlanException failed) {
+        replaceUnusableBlas(key, plan, failed).execute(x, xOff, y, yOff, rowStride);
+      }
+    } catch (TornadoExecutionPlanException failed) {
+      throw new IllegalStateException("TornadoVM GEMV failed", failed);
+    } finally {
+      TornadoLaunchLock.unlock();
+    }
   }
 
   private static TornadoGemvLaunch cached(final WeightKey key)
@@ -201,42 +269,9 @@ final class TornadoGemvExecutor {
     gemvRows(x, xOff, w, wOff, bias, y, yOff, 1, in, out1 - out0, out0, out1);
   }
 
-  static void gemvRows(
-    final float[] x, final int xOff,
-    final float[] w, final int wOff,
-    final float[] bias,
-    final float[] y, final int yOff,
-    final int rows, final int in, final int rowStride,
-    final int out0, final int out1
-  ) {
-    int outCount = out1 - out0;
-    if (rows <= 0 || outCount <= 0 || in < 0) {
-      return;
-    }
-    if (outCount > Integer.MAX_VALUE / rows) {
-      throw new IllegalArgumentException("TornadoVM GEMV launch exceeds Integer range");
-    }
-    TornadoLaunchLock.lock();
-    try {
-      keepRowCount(rows);
-      long budgetBytes = TornadoDeviceBudget.weightBytes();
-      if (weightSpanBytes(outCount, in) > budgetBytes) {
-        projectInWeightTiles(
-          x, xOff, w, wOff, bias, y, yOff, rows, in, rowStride, out0, out1, budgetBytes);
-        return;
-      }
-      WeightKey key = WeightKey.of(w, wOff, bias, in, out0, outCount, rows);
-      TornadoGemvLaunch plan = cached(key);
-      try {
-        plan.execute(x, xOff, y, yOff, rowStride);
-      } catch (RuntimeException | TornadoExecutionPlanException failed) {
-        replaceUnusableBlas(key, plan, failed).execute(x, xOff, y, yOff, rowStride);
-      }
-    } catch (TornadoExecutionPlanException failed) {
-      throw new IllegalStateException("TornadoVM GEMV failed", failed);
-    } finally {
-      TornadoLaunchLock.unlock();
-    }
+  @FunctionalInterface
+  private interface TileLoader {
+    void load(float[] target, int start, int count);
   }
 
   @SuppressWarnings("ArrayRecordComponent")
@@ -431,7 +466,7 @@ final class TornadoGemvExecutor {
   private record TileKey(int rows, int in, int outCount, boolean withBias) {
   }
 
-  private record StreamedTile(GemvPlan plan, float[] weight, float[] bias, int in)
+  private record StreamedTile(GemvPlan plan, float[] weight, float[] bias)
     implements TornadoGemvLaunch {
 
     static StreamedTile compile(
@@ -445,7 +480,7 @@ final class TornadoGemvExecutor {
       String name =
         "nanollvm-gemv-tile-%d-%d-%d-%d".formatted(rows, in, outCount, withBias ? 1 : 0);
       GemvPlan plan = openTiled(name, key, weight, bias, xScratch, yScratch);
-      return new StreamedTile(plan, weight, bias, in);
+      return new StreamedTile(plan, weight, bias);
     }
 
     private static GemvPlan openTiled(
@@ -475,19 +510,6 @@ final class TornadoGemvExecutor {
         .withGridScheduler(scheduler)
         .withoutPlanResultsHistory();
       return new GemvPlan(plan, xScratch, yScratch, key.rows(), key.in(), 0, key.outCount());
-    }
-
-    void copySlice(
-      final float[] source, final int sourceOffset,
-      final float[] biasSource, final int out, final int count
-    ) {
-      for (int row = 0; row < count; row++) {
-        int from = Math.toIntExact(sourceOffset + (long) (out + row) * this.in);
-        System.arraycopy(source, from, this.weight, Math.toIntExact((long) row * this.in), this.in);
-      }
-      if (biasSource != null) {
-        System.arraycopy(biasSource, out, this.bias, 0, count);
-      }
     }
 
     @Override

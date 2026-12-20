@@ -369,6 +369,10 @@ public final class MatmulRuntime implements AutoCloseable {
   ) {
     this.requireOpen();
     requireNonNull(dequant, "dequant");
+    if (rows > 0 && in > 0 && out > 0
+      && KERNELS.projectPacked(x, xOffset, dequant, bias, y, yOffset, rows, in, out)) {
+      return;
+    }
     if (!this.parallelEnabled() || out < MIN_PARALLEL_OUT) {
       this.packedLinearRange(x, xOffset, dequant, bias, y, yOffset, rows, in, out, 0, out);
       return;

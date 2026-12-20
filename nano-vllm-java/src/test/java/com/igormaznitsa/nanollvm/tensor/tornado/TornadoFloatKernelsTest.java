@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.igormaznitsa.nanollvm.tensor.FloatKernels;
 import com.igormaznitsa.nanollvm.tensor.FloatKernelsFactory;
+import com.igormaznitsa.nanollvm.tensor.MatmulRuntime;
+import java.util.Arrays;
 import org.junit.jupiter.api.Test;
 
 class TornadoFloatKernelsTest {
@@ -79,6 +81,46 @@ class TornadoFloatKernelsTest {
   private static void fillSequence(final float[] values, final float scale) {
     for (int i = 0; i < values.length; i++) {
       values[i] = (i % 19) * scale;
+    }
+  }
+
+  @Test
+  void packedProjectionRefreshesWeightsAndBiasAcrossTilesAndCalls() {
+    assumeTrue(TornadoFloatKernelsProvider.isAvailable(), "TornadoVM device required");
+    final int rows = 4;
+    final int in = 1024;
+    final int out = 2051;
+    final float[] input = new float[rows * in + 3];
+    final float[] bias = new float[out];
+    final float[] output = new float[rows * out + 4];
+    for (int row = 0; row < rows; row++) {
+      input[3 + row * in] = row + 1;
+    }
+    Arrays.fill(output, -1f);
+
+    for (final int pass : new int[] {0, 1}) {
+      Arrays.fill(bias, pass + 0.5f);
+      TornadoGemvExecutor.projectPacked(input, 3,
+        (row, dst, offset) -> Arrays.fill(dst, offset, offset + in, row + pass),
+        bias, output, 2, rows, in, out);
+      for (int row = 0; row < rows; row++) {
+        for (int col = 0; col < out; col++) {
+          assertEquals((row + 1) * (col + pass) + bias[col], output[2 + row * out + col]);
+        }
+      }
+      assertEquals(-1f, output[1]);
+      assertEquals(-1f, output[2 + rows * out]);
+    }
+  }
+
+  @Test
+  void packedRuntimeDoesNotRepeatTheFirstEightOutputs() {
+    assumeTrue(FloatKernelsFactory.isTornadoAvailable());
+    final float[] output = new float[4 * 19];
+    MatmulRuntime.sequential().linearPackedRows(new float[] {1, 2, 3, 4}, 0,
+      (row, dst, offset) -> dst[offset] = row, null, output, 0, 4, 1, 19);
+    for (int i = 0; i < output.length; i++) {
+      assertEquals((i / 19 + 1) * (i % 19), output[i]);
     }
   }
 

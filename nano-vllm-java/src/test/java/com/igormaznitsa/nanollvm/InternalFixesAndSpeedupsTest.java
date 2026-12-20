@@ -44,6 +44,7 @@ import com.igormaznitsa.nanollvm.tensor.LinearKernel;
 import com.igormaznitsa.nanollvm.tensor.MatmulRuntime;
 import com.igormaznitsa.nanollvm.tensor.Ops;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
+import com.igormaznitsa.nanollvm.tensor.kernels.PackedLinearKernel;
 import com.igormaznitsa.nanollvm.tensor.vector.VectorSoftmax;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -175,13 +176,28 @@ final class InternalFixesAndSpeedupsTest {
     return new PackedWeight(packed, TYPE_Q8_0, new int[] {rows, cols}, elements);
   }
 
-  @Test
-  void packedQ8ProjectionMatchesDenseWithBiasOffsetsAndPanelTails() {
-    int in = 64;
-    int out = 137;
-    PackedWeight weight = q8Weight(out, in);
+  private static PackedWeight kWeight(final int type, final int rows, final int cols) {
+    final int stride = GgufDequant.typeBlockSize(type);
+    final byte[] packed = new byte[(int) GgufDequant.packedByteLength(type, rows * cols)];
+    new Random(type).nextBytes(packed);
+    for (int block = 0; block < packed.length; block += stride) {
+      if (type == TYPE_Q4_K) {
+        packed[block + 1] = 0x10;
+        packed[block + 3] = 0x18;
+      } else {
+        packed[block + stride - 1] = 0x08;
+      }
+    }
+    return new PackedWeight(packed, type, new int[] {rows, cols}, rows * cols);
+  }
+
+  private static void assertProjection(final PackedWeight weight) {
+    final int in = weight.size(1);
+    final int out = weight.size(0);
     LinearKernel packed = LinearKernel.of(weight);
     LinearKernel dense = LinearKernel.of(weight.materialize());
+    assertArrayEquals(weight.materialize().data(),
+      ((PackedLinearKernel) packed).materialize().data());
     float[] bias = randomTensor(new Random(5), out).data();
     try (MatmulRuntime runtime = MatmulRuntime.builder().cpuThreads(2).build()) {
       for (int rows : new int[] {1, 3, 4, 17}) {
@@ -193,6 +209,15 @@ final class InternalFixesAndSpeedupsTest {
         dense.apply(x, 3, bias, expected, 2, rows, runtime);
         assertArrayEquals(expected, actual, 1e-4f, "rows=" + rows);
       }
+    }
+  }
+
+  @Test
+  void packedProjectionsMatchDenseWithBiasOffsetsAndPanelTails() {
+    assertProjection(q8Weight(137, 64));
+    for (final int type : new int[] {TYPE_Q4_K, TYPE_Q6_K}) {
+      assertProjection(kWeight(type, 137, 768));
+      assertProjection(kWeight(type, 138, 128));
     }
   }
 

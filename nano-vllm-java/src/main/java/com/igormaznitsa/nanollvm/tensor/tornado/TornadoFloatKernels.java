@@ -2,6 +2,10 @@ package com.igormaznitsa.nanollvm.tensor.tornado;
 
 import com.igormaznitsa.nanollvm.layers.DeviceDecoders;
 import com.igormaznitsa.nanollvm.tensor.FloatKernels;
+import com.igormaznitsa.nanollvm.tensor.MatmulRuntime.PackedRowDequant;
+import com.igormaznitsa.nanollvm.tensor.Tensor;
+import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * TornadoVM {@link FloatKernels}. Dense GEMV, attention, and elementwise work run as device tasks.
@@ -15,7 +19,7 @@ public final class TornadoFloatKernels extends FloatKernels {
   TornadoFloatKernels() {
     DeviceDecoders.register(new DeviceDecoders.Step() {
       @Override
-      public com.igormaznitsa.nanollvm.tensor.Tensor[] forward(final DeviceDecoders.Layer layer) {
+      public Tensor[] forward(final DeviceDecoders.Layer layer) {
         return TornadoDecoder.forward(layer);
       }
 
@@ -27,6 +31,14 @@ public final class TornadoFloatKernels extends FloatKernels {
       @Override
       public void closeFrame() {
         TornadoDecoder.closeFrame();
+      }
+
+      @Override
+      public void releaseCaches(final Tensor[] keyCaches) {
+        TornadoDecoder.releasePlans(Arrays.stream(keyCaches)
+          .filter(Objects::nonNull)
+          .map(Tensor::data)
+          .toArray(float[][]::new));
       }
     });
   }
@@ -40,7 +52,7 @@ public final class TornadoFloatKernels extends FloatKernels {
   public void releaseWeights(final float[]... weights) {
     TornadoGemvExecutor.releaseWeights(weights);
     TornadoConvExecutor.releaseWeights(weights);
-    TornadoDecoder.releaseWeights(weights);
+    TornadoDecoder.releasePlans(weights);
   }
 
   @Override
@@ -60,6 +72,16 @@ public final class TornadoFloatKernels extends FloatKernels {
 
   @Override
   public boolean prefersSingleShotGemv() {
+    return true;
+  }
+
+  @Override
+  protected boolean projectPacked(
+    final float[] x, final int xOffset, final PackedRowDequant dequant,
+    final float[] bias, final float[] y, final int yOffset,
+    final int rows, final int in, final int out
+  ) {
+    TornadoGemvExecutor.projectPacked(x, xOffset, dequant, bias, y, yOffset, rows, in, out);
     return true;
   }
 

@@ -1,8 +1,10 @@
 package com.igormaznitsa.nanollvm.tensor.tornado;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.igormaznitsa.nanollvm.engine.KvCacheArena;
 import com.igormaznitsa.nanollvm.internal.Context;
 import com.igormaznitsa.nanollvm.layers.DeviceDecoders;
 import com.igormaznitsa.nanollvm.layers.Norms.RotaryEmbedding;
@@ -358,6 +360,59 @@ class TornadoQwen3DecodeTest {
     for (int i = 0; i < expected.length; i++) {
       assertEquals(expected[i], actual[i], 2.0e-3f, "index " + i);
     }
+  }
+
+  private static float decodeResidual(
+    final DeviceDecoders.Layer layer, final int sequence, final int... slots
+  ) {
+    layer.context().set(false, null, null, 0, 0, new int[] {slots[slots.length - 1]},
+      new int[] {slots.length}, null, new int[] {sequence});
+    layer.context().bindPagedSlots(new int[][] {slots});
+    return TornadoDecoder.forward(layer)[1].data()[0];
+  }
+
+  @Test
+  void cachedDecoderAppendsNoncontiguousSlotsAndReloadsChangedHistory() {
+    assumeTrue(TornadoFloatKernelsProvider.isAvailable(), "TornadoVM device required");
+    FloatKernelsFactory.create("tornado");
+    final int before = TornadoDecoder.cachedPlanCount();
+    final Context context = new Context();
+    try (final KvCacheArena arena = new KvCacheArena(1, 1, 4, 1, 2)) {
+      final Tensor values = arena.getValueCache(0);
+      final Tensor identity = Tensor.of(new float[] {1, 0, 0, 1}, 2, 2);
+      final Tensor gain = Tensor.of(new float[] {1, 1}, 2);
+      final DeviceDecoders.Layer layer = DeviceDecoders.layer()
+        .highway()
+        .silu()
+        .positions(Tensor.zeros(1))
+        .hidden(Tensor.of(new float[] {1, 1}, 1, 2))
+        .context(context)
+        .qkv(Tensor.zeros(6, 2))
+        .output(identity)
+        .gateUp(Tensor.zeros(4, 2))
+        .down(identity)
+        .inputNorm(gain, false)
+        .postAttentionNorm(gain, false)
+        .epsilon(1e-5f)
+        .rope(RotaryEmbedding.of(2, 2, 16, 10_000f))
+        .heads(1, 1, 2)
+        .scoreScale(1f)
+        .caches(arena.getKeyCache(0), values)
+        .build();
+
+      values.data()[0] = 8f;
+      assertEquals(1f, decodeResidual(layer, 1, 2), 1e-5f);
+      values.data()[4] = 10f;
+      assertEquals(1f, decodeResidual(layer, 1, 2, 3), 1e-5f);
+      values.data()[2] = 6f;
+      assertEquals(3f, decodeResidual(layer, 1, 1, 3, 0), 1e-5f);
+      values.data()[2] = 12f;
+      assertEquals(4f, decodeResidual(layer, 2, 1, 3, 0, 2), 1e-5f);
+      assertEquals(1f, decodeResidual(layer, 3, 3), 1e-5f);
+      assertThrows(IllegalArgumentException.class, () -> decodeResidual(layer, 3, 3, 4));
+      assertEquals(before + 1, TornadoDecoder.cachedPlanCount());
+    }
+    assertEquals(before, TornadoDecoder.cachedPlanCount());
   }
 
   @Test

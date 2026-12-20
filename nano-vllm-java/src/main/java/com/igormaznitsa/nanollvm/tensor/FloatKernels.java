@@ -1,6 +1,8 @@
 package com.igormaznitsa.nanollvm.tensor;
 
 import com.igormaznitsa.nanollvm.internal.GgufDequant;
+import com.igormaznitsa.nanollvm.models.internal.PackedWeight;
+import com.igormaznitsa.nanollvm.tensor.kernels.PackedLinearKernel;
 
 /**
  * Pluggable low-level float kernels over contiguous {@code float[]} slices.
@@ -204,6 +206,25 @@ public abstract class FloatKernels {
    */
   public abstract float dot(final float[] a, final int aOffset, final float[] b, final int bOffset,
                             final int n);
+
+  protected PackedLinearKernel packedLinear(final PackedWeight weight, final String name) {
+    final int type = weight.ggmlType();
+    if (!GgufDequant.supportsFusedDot(type)) {
+      return PackedLinearKernel.of(weight, name, weight::dequantizeRow);
+    }
+
+    final int width = weight.size(1);
+    return PackedLinearKernel.of(weight, name, weight::dequantizeRow, (row, x, xOff) ->
+      GgufDequant.dotRow(weight.rawPacked(), type, weight.numel(), row, width, x, xOff));
+  }
+
+  protected boolean projectPacked(
+    final float[] x, final int xOffset, final MatmulRuntime.PackedRowDequant dequant,
+    final float[] bias, final float[] y, final int yOffset,
+    final int rows, final int in, final int out
+  ) {
+    return false;
+  }
 
   public float dotQ8_0(final byte[] packed, final int offset, final int blocks,
                        final float[] x, final int xOff) {

@@ -372,7 +372,7 @@ public final class GgufDequant {
     return sum;
   }
 
-  public static float q8BlockScale(final byte[] packed, final int blockOffset) {
+  public static float blockScaleF16(final byte[] packed, final int blockOffset) {
     return Float.float16ToFloat((short) u16LE(packed, blockOffset));
   }
 
@@ -383,7 +383,7 @@ public final class GgufDequant {
     int byteOff = startByte;
     int xb = xOff;
     for (int b = 0; b < blocks; b++) {
-      float d = q8BlockScale(packed, byteOff);
+      float d = blockScaleF16(packed, byteOff);
       int qsOff = byteOff + 2;
       float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
       for (int j = 0; j < QK8_0; j += 4) {
@@ -798,7 +798,7 @@ public final class GgufDequant {
   private static void dequantOneQ8_0(
     final byte[] packed, final int byteOff, final float[] dst, final int dstOff
   ) {
-    float d = q8BlockScale(packed, byteOff);
+    float d = blockScaleF16(packed, byteOff);
     int qsOff = byteOff + 2;
     for (int j = 0; j < QK8_0; j++) {
       dst[dstOff + j] = packed[qsOff + j] * d;
@@ -1067,14 +1067,14 @@ public final class GgufDequant {
     }
   }
 
-  private static int scaleMinK4(final int j, final byte[] q, final int off) {
+  public static int scaleMinK4(final int j, final byte[] q, final int off) {
     if (j < 4) {
       return q[off + j] & 63;
     }
     return (q[off + j + 4] & 0x0F) | (((q[off + j - 4] & 0xFF) >> 6) << 4);
   }
 
-  private static int scaleMinK4Min(final int j, final byte[] q, final int off) {
+  public static int scaleMinK4Min(final int j, final byte[] q, final int off) {
     if (j < 4) {
       return q[off + j + 4] & 63;
     }

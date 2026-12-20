@@ -49,6 +49,13 @@ public final class DeviceDecoders {
     openFrame();
   }
 
+  public static void releaseCaches(final Tensor[] keyCaches) {
+    final Step step = decoder;
+    if (step != null) {
+      step.releaseCaches(keyCaches);
+    }
+  }
+
   public enum Shape {
     HIGHWAY,
     NORM_BRANCH,
@@ -68,6 +75,9 @@ public final class DeviceDecoders {
     }
 
     default void closeFrame() {
+    }
+
+    default void releaseCaches(final Tensor[] keyCaches) {
     }
   }
 

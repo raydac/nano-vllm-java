@@ -65,7 +65,6 @@ public final class TornadoDecoder {
    * Largest accepted {@code -Dnanollvm.tornado.layers} value.
    */
   static final int MAX_LAYERS = 16;
-  private static final Map<Key, LayerPlan> PLANS = new HashMap<>();
   private static final Map<GroupKey, LayerPlan.GroupPlan> GROUPS = new HashMap<>();
   private static final ThreadLocal<Frame> FRAME = new ThreadLocal<>();
   private static int configuredLayers = -1;
@@ -105,41 +104,36 @@ public final class TornadoDecoder {
   }
 
   private static Tensor[] runImmediate(final Layer layer) {
-    int rows = layer.hidden().size(0);
-    int hidden = layer.hidden().size(1);
-    Tensor hiddenOut = Tensor.zeros(rows, hidden);
-    Tensor residualOut = layer.shape() == HIGHWAY ? Tensor.zeros(rows, hidden) : null;
-    LayerPlan plan = plan(layer);
-    for (int token = 0; token < rows; token++) {
-      plan.token(
-        layer, token, hiddenOut.data(), residualOut == null ? null : residualOut.data());
-    }
-    return residualOut == null
-      ? new Tensor[] {hiddenOut}
-      : new Tensor[] {hiddenOut, residualOut};
+    final Tensor[] outputs = layerOutputs(layer);
+    final List<Pending> batch = List.of(new Pending(layer, outputs));
+    group(batch).run(batch);
+    return outputs;
   }
 
-  static void releaseWeights(final float[]... weights) {
-    if (weights == null || weights.length == 0) {
+  static int cachedPlanCount() {
+    TornadoLaunchLock.lock();
+    try {
+      return GROUPS.size();
+    } finally {
+      TornadoLaunchLock.unlock();
+    }
+  }
+
+  static void releasePlans(final float[]... buffers) {
+    if (buffers == null || buffers.length == 0) {
       return;
     }
     Set<float[]> drop = Collections.newSetFromMap(new IdentityHashMap<>());
-    for (float[] weight : weights) {
-      if (weight != null) {
-        drop.add(weight);
+    for (float[] buffer : buffers) {
+      if (buffer != null) {
+        drop.add(buffer);
       }
     }
     TornadoLaunchLock.lock();
     try {
-      PLANS.entrySet().removeIf(entry -> {
-        if (!entry.getValue().uses(drop)) {
-          return false;
-        }
-        entry.getValue().closeQuietly();
-        return true;
-      });
       GROUPS.entrySet().removeIf(entry -> {
-        if (!entry.getValue().uses(drop)) {
+        if (!entry.getValue().uses(drop)
+          && Collections.disjoint(drop, Arrays.asList(entry.getKey().caches))) {
           return false;
         }
         entry.getValue().closeQuietly();
@@ -180,22 +174,6 @@ public final class TornadoDecoder {
       return true;
     }
     return context.pagedSlots() != null && context.pagedSlots()[0] != null;
-  }
-
-  private static LayerPlan plan(final Layer layer) {
-    TornadoLaunchLock.lock();
-    try {
-      Key key = new Key(primary(layer), layer.keyCache() == null ? null : layer.keyCache().data());
-      LayerPlan cached = PLANS.get(key);
-      if (cached != null) {
-        return cached;
-      }
-      LayerPlan compiled = LayerPlan.compile(layer);
-      PLANS.put(key, compiled);
-      return compiled;
-    } finally {
-      TornadoLaunchLock.unlock();
-    }
   }
 
   /**
@@ -307,10 +285,6 @@ public final class TornadoDecoder {
     }
   }
 
-  @SuppressWarnings("ArrayRecordComponent")
-  private record Key(float[] weight, float[] keyCache) {
-  }
-
   private record Pending(Layer layer, Tensor[] outputs) {
   }
 
@@ -353,27 +327,21 @@ public final class TornadoDecoder {
 
     private static GroupKey of(final List<Pending> batch) {
       float[][] weights = new float[batch.size()][];
-      float[][] caches = new float[batch.size()][];
+      float[][] caches = new float[batch.size() * 2][];
       for (int index = 0; index < batch.size(); index++) {
         Layer layer = batch.get(index).layer;
         weights[index] = primary(layer);
-        caches[index] = layer.keyCache() == null ? null : layer.keyCache().data();
+        caches[2 * index] = layer.keyCache() == null ? null : layer.keyCache().data();
+        caches[2 * index + 1] = layer.valueCache() == null ? null : layer.valueCache().data();
       }
       return new GroupKey(weights, caches);
     }
 
     @Override
     public boolean equals(final Object other) {
-      if (!(other instanceof GroupKey that) || this.weights.length != that.weights.length) {
-        return false;
-      }
-      for (int index = 0; index < this.weights.length; index++) {
-        if (this.weights[index] != that.weights[index] ||
-          this.caches[index] != that.caches[index]) {
-          return false;
-        }
-      }
-      return true;
+      return other instanceof GroupKey that
+        && Arrays.equals(this.weights, that.weights)
+        && Arrays.equals(this.caches, that.caches);
     }
 
     @Override
@@ -383,78 +351,7 @@ public final class TornadoDecoder {
   }
 
   private static final class LayerPlan {
-    private final TornadoExecutionPlan plan;
-    private final float[][] sources;
-    private final float[] x;
-    private final float[] residual;
-    private final float[] angles;
-    private final float[] perLayer;
-    private final float[] hiddenOut;
-    private final float[] residualOut;
-    private final float[] rotatedKey;
-    private final float[] storedValue;
-    private final float[] keyCache;
-    private final float[] valueCache;
-    private final int[] params;
-    private final int[] slots;
-    private final int hidden;
-    private final int keySize;
-    private final int cacheOffset;
-    private final int valueOffset;
-    private final int window;
-    private final boolean attention;
-    private final boolean writeKv;
-    private final RotaryEmbedding rope;
-    private int lastKeyLength = -1;
-    private int[] lastSlots;
-
-    private LayerPlan(
-      final TornadoExecutionPlan plan,
-      final float[][] sources,
-      final float[] x, final float[] residual, final float[] angles, final float[] perLayer,
-      final float[] hiddenOut, final float[] residualOut,
-      final float[] rotatedKey, final float[] storedValue,
-      final float[] keyCache, final float[] valueCache,
-      final int[] params, final int[] slots,
-      final int hidden, final int keySize, final int cacheOffset, final int valueOffset,
-      final int window, final boolean attention, final boolean writeKv,
-      final RotaryEmbedding rope
-    ) {
-      this.plan = plan;
-      this.sources = sources;
-      this.x = x;
-      this.residual = residual;
-      this.angles = angles;
-      this.perLayer = perLayer;
-      this.hiddenOut = hiddenOut;
-      this.residualOut = residualOut;
-      this.rotatedKey = rotatedKey;
-      this.storedValue = storedValue;
-      this.keyCache = keyCache;
-      this.valueCache = valueCache;
-      this.params = params;
-      this.slots = slots;
-      this.hidden = hidden;
-      this.keySize = keySize;
-      this.cacheOffset = cacheOffset;
-      this.valueOffset = valueOffset;
-      this.window = window;
-      this.attention = attention;
-      this.writeKv = writeKv;
-      this.rope = rope;
-    }
-
-    static LayerPlan compile(final Layer layer) {
-      int hidden = layer.hidden().size(1);
-      Draft draft = new Draft("nanollvm-layer-" + System.identityHashCode(primary(layer)));
-      float[] x = new float[hidden];
-      float[] residual = new float[hidden];
-      draft.every(x);
-      draft.every(residual);
-      List<float[]> host = new ArrayList<>();
-      Stage stage = append(draft, layer, x, residual, true, host);
-      draft.host(host);
-      return stage.plan(draft.open(), sources(layer));
+    private LayerPlan() {
     }
 
     static GroupPlan compileGroup(final GroupKey key, final List<Pending> batch) {
@@ -654,19 +551,20 @@ public final class TornadoDecoder {
 
       float[] cacheKey = layer.keyCache().data();
       float[] cacheValue = layer.valueCache().data();
+      int[] slots = new int[slotCount];
       if (layer.writeKv()) {
         draft.resident(cacheKey);
         draft.resident(cacheValue);
+        draft.graph = draft.graph.transferToDevice(FIRST_EXECUTION, (Object) slots);
         draft.graph = draft.graph.task(draft.id("store"), TornadoQwen3LayerKernels::storeKv,
-          rotatedKey, storedValue, cacheKey, cacheValue, params);
+          rotatedKey, storedValue, cacheKey, cacheValue, slots, params);
       } else {
         draft.every(cacheKey);
         draft.every(cacheValue);
+        draft.every(slots);
       }
-      int[] slots = new int[slotCount];
       float[] coeff = {layer.scoreScale(), Float.NEGATIVE_INFINITY};
       float[] attended = new float[querySize];
-      draft.every(slots);
       draft.resident(coeff);
       draft.resident(attended);
       draft.graph = draft.graph.task(draft.id("attend"), TornadoQwen3LayerKernels::attendOne,
@@ -1022,119 +920,6 @@ public final class TornadoDecoder {
       }
     }
 
-    void token(
-      final Layer layer, final int token, final float[] hiddenDest, final float[] residualDest
-    ) {
-      this.loadInput(layer, token);
-      int keyLength = this.prepare(layer, token);
-      TornadoLaunchLock.lock();
-      try {
-        if (this.needsCacheRefresh(keyLength)) {
-          this.plan.transferToDevice(this.keyCache, this.valueCache);
-        }
-        this.plan.execute();
-        this.rememberKeyLength(keyLength);
-      } finally {
-        TornadoLaunchLock.unlock();
-      }
-      this.publish(hiddenDest, residualDest, token * this.hidden);
-    }
-
-    private void loadInput(final Layer layer, final int token) {
-      int row = token * this.hidden;
-      System.arraycopy(
-        layer.hidden().data(), layer.hidden().offset() + row, this.x, 0, this.hidden);
-      if (layer.residual() != null) {
-        System.arraycopy(
-          layer.residual().data(), layer.residual().offset() + row, this.residual, 0, this.hidden);
-      }
-    }
-
-    private int prepare(final Layer layer, final int token) {
-      if (this.perLayer != null) {
-        System.arraycopy(
-          layer.perLayerInput().data(),
-          layer.perLayerInput().offset() + token * this.perLayer.length,
-          this.perLayer, 0, this.perLayer.length);
-      }
-      if (!this.attention) {
-        return 0;
-      }
-      int position = Math.round(layer.positions().get(token));
-      this.rope.copyAngles(position, this.angles);
-      int keyLength = keyLength(layer.context(), token);
-      int[] source = sourceSlots(layer.context(), keyLength);
-      int slot = layer.context().slotMapping()[token];
-      if (keyLength > this.slots.length || slot < 0) {
-        throw new IllegalArgumentException("device cache cannot hold this token");
-      }
-      System.arraycopy(source, 0, this.slots, 0, keyLength);
-      this.params[POSITION] = position;
-      this.params[SLOT] = slot;
-      this.params[KEY_LENGTH] = keyLength;
-      this.params[HAS_RESIDUAL] = layer.shape() == HIGHWAY && layer.residual() != null ? 1 : 0;
-      this.params[WINDOW] = this.window;
-      this.params[CACHE_OFFSET] = this.cacheOffset;
-      return keyLength;
-    }
-
-    private boolean needsCacheRefresh(final int keyLength) {
-      if (!this.writeKv) {
-        return false;
-      }
-      if (this.lastKeyLength < 0) {
-        return false;
-      }
-      if (keyLength != this.lastKeyLength + 1 || this.lastSlots == null) {
-        return true;
-      }
-      for (int i = 0; i < this.lastKeyLength; i++) {
-        if (this.lastSlots[i] != this.slots[i]) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    private void rememberKeyLength(final int keyLength) {
-      if (this.writeKv) {
-        this.lastKeyLength = keyLength;
-        this.lastSlots = Arrays.copyOf(this.slots, keyLength);
-      }
-    }
-
-    private void publish(final float[] hiddenDest, final float[] residualDest, final int row) {
-      System.arraycopy(this.hiddenOut, 0, hiddenDest, row, this.hidden);
-      if (residualDest != null) {
-        System.arraycopy(this.residualOut, 0, residualDest, row, this.hidden);
-      }
-      if (!this.writeKv) {
-        return;
-      }
-      int slot = this.params[SLOT];
-      int keyBase = this.cacheOffset + slot * this.keySize;
-      int valueBase = this.valueOffset + slot * this.keySize;
-      System.arraycopy(this.rotatedKey, 0, this.keyCache, keyBase, this.keySize);
-      System.arraycopy(this.storedValue, 0, this.valueCache, valueBase, this.keySize);
-    }
-
-    boolean uses(final Set<float[]> weights) {
-      for (float[] source : this.sources) {
-        if (weights.contains(source)) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    void closeQuietly() {
-      try {
-        this.plan.close();
-      } catch (TornadoExecutionPlanException failure) {
-        requireNonNull(failure);
-      }
-    }
-
     private static final class Stage {
       private final float[] x;
       private final float[] residual;
@@ -1157,7 +942,8 @@ public final class TornadoDecoder {
       private final boolean writeKv;
       private final RotaryEmbedding rope;
       private int lastKeyLength = -1;
-      private int[] lastSlots;
+      private int lastSequence;
+
       private Stage(
         final float[] x, final float[] residual, final float[] angles, final float[] perLayer,
         final float[] hiddenOut, final float[] residualOut,
@@ -1190,15 +976,6 @@ public final class TornadoDecoder {
         this.rope = rope;
       }
 
-      private LayerPlan plan(final TornadoExecutionPlan execution, final float[][] sources) {
-        return new LayerPlan(
-          execution, sources, this.x, this.residual, this.angles, this.perLayer,
-          this.hiddenOut, this.residualOut, this.rotatedKey, this.storedValue,
-          this.keyCache, this.valueCache, this.params, this.slots,
-          this.hidden, this.keySize, this.cacheOffset, this.valueOffset, this.window,
-          this.attention, this.writeKv, this.rope);
-      }
-
       private void loadInput(final Layer layer, final int token) {
         int row = token * this.hidden;
         System.arraycopy(
@@ -1210,7 +987,7 @@ public final class TornadoDecoder {
         }
       }
 
-      private int prepare(final Layer layer, final int token) {
+      private void prepare(final Layer layer, final int token, final TornadoExecutionPlan plan) {
         if (this.perLayer != null) {
           System.arraycopy(
             layer.perLayerInput().data(),
@@ -1218,48 +995,50 @@ public final class TornadoDecoder {
             this.perLayer, 0, this.perLayer.length);
         }
         if (!this.attention) {
-          return 0;
+          return;
         }
         int position = Math.round(layer.positions().get(token));
         this.rope.copyAngles(position, this.angles);
         int length = keyLength(layer.context(), token);
         int[] source = sourceSlots(layer.context(), length);
         int slot = layer.context().slotMapping()[token];
-        if (length > this.slots.length || slot < 0) {
+        if (length < 1 || length > this.slots.length || slot < 0 || slot >= this.slots.length
+          || source[length - 1] != slot) {
           throw new IllegalArgumentException("device cache cannot hold this token");
         }
-        System.arraycopy(source, 0, this.slots, 0, length);
+        this.prepareSlots(plan, layer.context().seqIds(), source, length);
         this.params[POSITION] = position;
         this.params[SLOT] = slot;
         this.params[KEY_LENGTH] = length;
         this.params[HAS_RESIDUAL] = layer.shape() == HIGHWAY && layer.residual() != null ? 1 : 0;
         this.params[WINDOW] = this.window;
         this.params[CACHE_OFFSET] = this.cacheOffset;
-        return length;
       }
 
-      private boolean needsCacheRefresh(final int keyLength) {
-        if (!this.writeKv) {
-          return false;
+      private void prepareSlots(
+        final TornadoExecutionPlan plan, final int[] sequences, final int[] source, final int length
+      ) {
+        final int prefix = length - 1;
+        final int sequence = sequences == null || sequences.length == 0 ? -1 : sequences[0];
+        final boolean append = this.writeKv && prefix == this.lastKeyLength
+          && sequence == this.lastSequence &&
+          Arrays.equals(source, 0, prefix, this.slots, 0, prefix);
+        final boolean refresh = this.writeKv && this.lastKeyLength >= 0 && prefix > 0 && !append;
+        this.lastKeyLength = 0;
+        this.lastSequence = sequence;
+        if (append) {
+          this.slots[prefix] = source[prefix];
+          return;
         }
-        if (this.lastKeyLength < 0) {
-          return false;
-        }
-        if (keyLength != this.lastKeyLength + 1 || this.lastSlots == null) {
-          return true;
-        }
-        for (int i = 0; i < this.lastKeyLength; i++) {
-          if (this.lastSlots[i] != this.slots[i]) {
-            return true;
+
+        for (int i = 0; i < prefix; i++) {
+          if (source[i] < 0 || source[i] >= this.slots.length) {
+            throw new IllegalArgumentException("device cache slot out of range: " + source[i]);
           }
         }
-        return false;
-      }
-
-      private void rememberKeyLength(final int keyLength) {
-        if (this.writeKv) {
-          this.lastKeyLength = keyLength;
-          this.lastSlots = Arrays.copyOf(this.slots, keyLength);
+        System.arraycopy(source, 0, this.slots, 0, length);
+        if (refresh) {
+          plan.transferToDevice(this.keyCache, this.valueCache, this.slots);
         }
       }
 
@@ -1281,6 +1060,7 @@ public final class TornadoDecoder {
         int valueBase = this.valueOffset + slot * this.keySize;
         System.arraycopy(this.rotatedKey, 0, this.keyCache, keyBase, this.keySize);
         System.arraycopy(this.storedValue, 0, this.valueCache, valueBase, this.keySize);
+        this.lastKeyLength = this.params[KEY_LENGTH];
       }
     }
 
@@ -1303,39 +1083,28 @@ public final class TornadoDecoder {
       }
 
       private void run(final List<Pending> batch) {
-        int rows = batch.getFirst().layer.hidden().size(0);
+        final int rows = batch.getFirst().layer.hidden().size(0);
         for (int token = 0; token < rows; token++) {
-          this.stages.getFirst().loadInput(batch.getFirst().layer, token);
-          int keyLength = 0;
-          for (int index = 0; index < this.stages.size(); index++) {
-            int length = this.stages.get(index).prepare(batch.get(index).layer, token);
-            if (length > 0) {
-              keyLength = length;
-            }
-          }
           TornadoLaunchLock.lock();
           try {
-            for (Stage stage : this.stages) {
-              if (stage.needsCacheRefresh(keyLength)) {
-                this.plan.transferToDevice(stage.keyCache, stage.valueCache);
-              }
-            }
-            this.plan.execute();
-            for (Stage stage : this.stages) {
-              stage.rememberKeyLength(keyLength);
-            }
+            this.projectToken(batch, token);
           } finally {
             TornadoLaunchLock.unlock();
           }
-          int row = token * this.hidden;
-          int lastIndex = this.stages.size() - 1;
-          for (int index = 0; index < this.stages.size(); index++) {
-            this.stages.get(index).publishKv();
-          }
-          Tensor[] outputs = batch.get(lastIndex).outputs;
-          this.stages.get(lastIndex).publishActivation(
-            outputs[0].data(), outputs.length > 1 ? outputs[1].data() : null, row);
         }
+      }
+
+      private void projectToken(final List<Pending> batch, final int token) {
+        this.stages.getFirst().loadInput(batch.getFirst().layer, token);
+        for (int index = 0; index < this.stages.size(); index++) {
+          this.stages.get(index).prepare(batch.get(index).layer, token, this.plan);
+        }
+
+        this.plan.execute();
+        this.stages.forEach(Stage::publishKv);
+        final Tensor[] outputs = batch.getLast().outputs;
+        this.stages.getLast().publishActivation(
+          outputs[0].data(), outputs.length > 1 ? outputs[1].data() : null, token * this.hidden);
       }
 
       private boolean uses(final Set<float[]> weights) {
@@ -1388,6 +1157,7 @@ public final class TornadoDecoder {
 
     private void setPrefix(final String prefix) {
       this.prefix = prefix;
+      this.perLayerRow = null;
     }
 
     private String id(final String task) {
@@ -1413,8 +1183,7 @@ public final class TornadoDecoder {
     }
 
     private void host(final List<float[]> outputs) {
-      this.graph =
-        this.graph.transferToHost(EVERY_EXECUTION, (Object) outputs.toArray(float[][]::new));
+      this.graph = this.graph.transferToHost(EVERY_EXECUTION, outputs.toArray());
     }
 
     private void gemv(

@@ -2,9 +2,14 @@ package com.igormaznitsa.nanollvm.tensor.vector;
 
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.BLOCK_Q8_0;
 import static com.igormaznitsa.nanollvm.internal.GgufDequant.QK8_0;
-import static com.igormaznitsa.nanollvm.internal.GgufDequant.q8BlockScale;
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.QK_K;
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_Q4_K;
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.TYPE_Q6_K;
+import static com.igormaznitsa.nanollvm.internal.GgufDequant.blockScaleF16;
 
+import com.igormaznitsa.nanollvm.models.internal.PackedWeight;
 import com.igormaznitsa.nanollvm.tensor.FloatKernels;
+import com.igormaznitsa.nanollvm.tensor.kernels.PackedLinearKernel;
 import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.VectorOperators;
@@ -96,6 +101,19 @@ public final class VectorFloatKernels extends FloatKernels {
     return sum;
   }
 
+  @Override
+  protected PackedLinearKernel packedLinear(final PackedWeight weight, final String name) {
+    if ((LANE == 8 || LANE == 16) && weight.size(1) % QK_K == 0) {
+      switch (weight.ggmlType()) {
+        case TYPE_Q4_K:
+          return VectorKQuant.q4Kernel(weight, name);
+        case TYPE_Q6_K:
+          return VectorKQuant.q6Kernel(weight, name);
+      }
+    }
+    return super.packedLinear(weight, name);
+  }
+
   private static FloatVector q8Weights(final byte[] packed, final int offset, final int lane) {
     return (FloatVector) ByteVector.fromArray(Q8_BYTES, packed, offset + BLOCK_Q8_0 - QK8_0 + lane)
       .convertShape(VectorOperators.B2F, SPECIES, 0);
@@ -112,7 +130,7 @@ public final class VectorFloatKernels extends FloatKernels {
     int byteOffset = offset;
     int outputOffset = dstOff;
     for (int block = 0; block < blocks; block++) {
-      float scale = q8BlockScale(packed, byteOffset);
+      float scale = blockScaleF16(packed, byteOffset);
       for (int lane = 0; lane < QK8_0; lane += LANE) {
         q8Weights(packed, byteOffset, lane).mul(scale).intoArray(dst, outputOffset + lane);
       }
@@ -137,7 +155,7 @@ public final class VectorFloatKernels extends FloatKernels {
         subtotal = q8Weights(packed, byteOffset, lane)
           .fma(FloatVector.fromArray(SPECIES, x, inputOffset + lane), subtotal);
       }
-      total = total.add(subtotal.mul(q8BlockScale(packed, byteOffset)));
+      total = total.add(subtotal.mul(blockScaleF16(packed, byteOffset)));
       byteOffset += BLOCK_Q8_0;
       inputOffset += QK8_0;
     }

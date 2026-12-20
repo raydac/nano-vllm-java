@@ -79,10 +79,13 @@ final class TornadoQwen3LayerKernels {
 
   static void storeKv(
     final float[] key, final float[] value, final float[] keyCache, final float[] valueCache,
-    final int[] params
+    final int[] slots, final int[] params
   ) {
     int base = params[CACHE_OFFSET] + params[SLOT] * key.length;
     for (@Parallel int lane = 0; lane < key.length; lane++) {
+      if (lane == 0) {
+        slots[params[KEY_LENGTH] - 1] = params[SLOT];
+      }
       keyCache[base + lane] = key[lane];
       valueCache[base + lane] = value[lane];
     }

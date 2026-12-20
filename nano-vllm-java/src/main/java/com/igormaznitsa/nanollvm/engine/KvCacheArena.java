@@ -1,5 +1,6 @@
 package com.igormaznitsa.nanollvm.engine;
 
+import com.igormaznitsa.nanollvm.layers.DeviceDecoders;
 import com.igormaznitsa.nanollvm.tensor.Tensor;
 import java.util.Arrays;
 
@@ -129,6 +130,7 @@ public final class KvCacheArena implements AutoCloseable {
    */
   @Override
   public void close() {
+    DeviceDecoders.releaseCaches(this.keyCaches);
     Arrays.fill(this.keyCaches, null);
     Arrays.fill(this.valueCaches, null);
   }
